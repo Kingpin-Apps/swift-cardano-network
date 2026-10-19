@@ -11,11 +11,14 @@ public struct ConnectionConfig: Codable, Sendable {
     public var networkMagic: UInt32 = 764824073
     /// Seconds to wait for a connection before timing out
     public var connectTimeoutSeconds: Double = 10.0
-    /// Maximum reconnect attempts; nil = unlimited
+    /// Not used. `CardanoNode` connections never reconnect.
+    @available(*, deprecated, message: "Not used: CardanoNode connections never reconnect. For reconnect with backoff, use the OutboundGovernor (ConnectionBehaviorConfig).")
     public var maxReconnectAttempts: Int? = nil
-    /// Base delay for exponential backoff on reconnect
+    /// Not used. `CardanoNode` connections never reconnect.
+    @available(*, deprecated, message: "Not used: CardanoNode connections never reconnect. For reconnect with backoff, use the OutboundGovernor (ConnectionBehaviorConfig).")
     public var reconnectBaseDelaySeconds: Double = 1.0
-    /// Cap for reconnect backoff delay
+    /// Not used. `CardanoNode` connections never reconnect.
+    @available(*, deprecated, message: "Not used: CardanoNode connections never reconnect. For reconnect with backoff, use the OutboundGovernor (ConnectionBehaviorConfig).")
     public var reconnectMaxDelaySeconds: Double = 60.0
 
     public init() {}

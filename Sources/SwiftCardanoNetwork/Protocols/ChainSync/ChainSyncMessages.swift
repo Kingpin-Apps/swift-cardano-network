@@ -69,6 +69,22 @@ public enum ChainSyncMessage: Sendable {
     case intersectNotFound(Tip)
 }
 
+// MARK: - Hex
+
+extension Point {
+    /// The block hash as lowercase hex, or `nil` for `.origin`.
+    public var hashHex: String? {
+        guard case .blockPoint(_, let hash) = self else { return nil }
+        return hash.hexString
+    }
+
+    /// The slot number, or `nil` for `.origin`.
+    public var slot: UInt64? {
+        guard case .blockPoint(let slot, _) = self else { return nil }
+        return slot
+    }
+}
+
 // MARK: - Helpers
 
 private extension [UInt8] {

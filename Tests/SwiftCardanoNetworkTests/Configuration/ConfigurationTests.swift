@@ -12,9 +12,6 @@ import Foundation
         #expect(c.networkMagic == 764_824_073)
         #expect(c.socketPath == nil)
         #expect(c.connectTimeoutSeconds == 10.0)
-        #expect(c.maxReconnectAttempts == nil)
-        #expect(c.reconnectBaseDelaySeconds == 1.0)
-        #expect(c.reconnectMaxDelaySeconds == 60.0)
     }
 
     @Test func codableRoundTrip() throws {
