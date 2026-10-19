@@ -1,3 +1,15 @@
+## 1.2.0 (2026-10-19)
+
+### Feat
+
+- **keepalive**: add one-shot keepAlive() and close the connection when probes fail
+- **handshake**: propose NtN v15, add version query and v16 Peras decoding
+
+### Fix
+
+- deprecate unused reconnect settings and add Point slot and hash hex
+- **logging**: log to stderr by default and keep the host app's logging config
+
 ## 1.1.1 (2026-05-28)
 
 ## 1.1.0 (2026-05-26)
