@@ -165,11 +165,14 @@ let config = CardanoNetworkConfiguration.loadFromEnvironment()
 
 ```swift
 var config = CardanoNetworkConfiguration.mainnet
-config.protocol.ntnVersions             = [14, 13]  // NtN Handshake versions (highest preferred)
+config.protocol.ntnVersions             = [15, 14]  // NtN Handshake versions (highest preferred; the default)
 config.protocol.ntcVersions             = [16, 15]  // NtC Handshake versions
-config.protocol.keepAliveIntervalSeconds = 60.0
+config.protocol.keepAliveIntervalSeconds = 60.0      // 0 turns the background KeepAlive loop off
 config.protocol.keepAliveTimeoutSeconds  = 10.0
+config.protocol.initiatorOnly            = true      // advertise InitiatorOnly (default false)
 ```
+
+NtN v15 (SRV support) is wire-identical to v14 and is proposed by default. cardano-node no longer supports anything before v14. Set `initiatorOnly` for clients that only talk to a node and run no responder protocols; peer sharing is then advertised as disabled, as upstream requires.
 
 ---
 
@@ -409,6 +412,36 @@ try await ps.done()
 
 Enable peer sharing in the handshake by setting `config.protocol.peerSharing = 1` before connecting.
 
+### KeepAlive (NtN only)
+
+Every NtN connection runs a KeepAlive loop in the background. If the peer stops answering, the connection is closed, so open streams end with an error instead of waiting forever. To time a single round trip, as `cardano-cli ping` does:
+
+```swift
+let rtt: Duration = try await connection.keepAlive()          // uses keepAliveTimeoutSeconds
+let quick = try await connection.keepAlive(timeoutSeconds: 2)
+```
+
+Probes run one at a time, so `keepAlive()` and the background loop never clash. `close()` sends KeepAlive `MsgDone` before closing the socket.
+
+### Handshake query
+
+Ask a node which versions it supports without opening a session — the equivalent of `cardano-cli ping --mode query`. The node answers with its version table and closes the connection.
+
+```swift
+var config = CardanoNetworkConfiguration.mainnet
+config.connection.host = "backbone.cardano.iog.io"
+
+let versions = try await CardanoNode.queryNodeVersions(config: config)
+for v in versions {          // highest first
+    print(v.version, v.versionData, v.perasSupport as Any)   // perasSupport is set for NtN v16+
+}
+
+// Local node over its Unix socket:
+let ntc = try await CardanoNode.queryClientVersions(config: localConfig)
+```
+
+`HandshakeClient.queryVersions(networkMagic:)` does the same on a channel you opened yourself.
+
 ### Dummy Protocols (testing / demos)
 
 Two dummy mini-protocols defined in §3.5 of the Ouroboros Network Specification are available for demos and integration tests. They are **not** part of the Node-to-Node or Node-to-Client protocol suites and are reserved on mux IDs `0x7FFE` (Ping-Pong) and `0x7FFD` (Request-Response).
@@ -542,6 +575,8 @@ var config = CardanoNetworkConfiguration.mainnet
 config.logging.level       = .debug
 config.logging.labelPrefix = "my-app.cardano"
 ```
+
+Library logs go to **standard error** by default (`config.logging.destination`), so they never mix with a command-line tool's own output. `LoggerFactory.configure(_:)` sets the library's logging once; a connection whose `config.logging` is left at its defaults does not overwrite it.
 
 Two additional log handlers are included for convenience:
 

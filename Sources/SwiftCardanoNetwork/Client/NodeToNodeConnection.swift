@@ -7,7 +7,11 @@ import NIOCore
 /// Obtain an instance via `CardanoNode.connectToNode(config:group:)`.
 ///
 /// A KeepAlive probe loop is automatically started on construction and runs in
-/// the background until `close()` is called.
+/// the background until `close()` is called. If a probe fails (the peer stops
+/// answering), the connection is closed so that open streams end with an
+/// error instead of waiting forever. Set
+/// `ProtocolConfig.keepAliveIntervalSeconds` to `0` to turn the loop off, and
+/// call `keepAlive(timeoutSeconds:)` to time a single probe.
 ///
 /// ```swift
 /// let connection = try await CardanoNode.connectToNode(config: .mainnet)
@@ -59,10 +63,18 @@ public struct NodeToNodeConnection: Sendable {
 
     // MARK: - Internal state
 
+    /// The KeepAlive client shared by the background loop and `keepAlive()`.
+    /// `nil` when the connection was created with `startKeepAlive: false`.
+    private let keepAliveClient: KeepAliveClient?
+
+    /// Default timeout for `keepAlive(timeoutSeconds:)`.
+    private let keepAliveTimeoutSeconds: Double
+
     /// The background KeepAlive probe task. `nil` when the connection was
     /// created with `startKeepAlive: false` (for example, for dummy-protocol
-    /// sessions that do not negotiate the full NtN suite).
-    private let _keepAliveTask: Task<Void, Error>?
+    /// sessions that do not negotiate the full NtN suite) or when
+    /// `keepAliveIntervalSeconds` is `0` or less.
+    private let _keepAliveTask: Task<Void, Never>?
 
     // MARK: - Init (package-internal; use CardanoNode.connectToNode)
 
@@ -85,17 +97,57 @@ public struct NodeToNodeConnection: Sendable {
         self.blockFetch = BlockFetchClient(channel: channel, demux: demux)
         self.txSubmission2 = TxSubmission2Client(channel: channel, demux: demux)
 
-        if startKeepAlive {
-            let handler = KeepAliveHandler(
-                channel: channel,
-                demux: demux,
-                intervalSeconds: protocolConfig.keepAliveIntervalSeconds,
-                timeoutSeconds: protocolConfig.keepAliveTimeoutSeconds
-            )
-            self._keepAliveTask = Task { try await handler.run() }
-        } else {
+        self.keepAliveTimeoutSeconds = protocolConfig.keepAliveTimeoutSeconds
+
+        guard startKeepAlive else {
+            self.keepAliveClient = nil
             self._keepAliveTask = nil
+            return
         }
+
+        let client = KeepAliveClient(channel: channel, demux: demux)
+        self.keepAliveClient = client
+
+        let interval = protocolConfig.keepAliveIntervalSeconds
+        let timeout = protocolConfig.keepAliveTimeoutSeconds
+        guard interval > 0 else {
+            self._keepAliveTask = nil
+            return
+        }
+        self._keepAliveTask = Task {
+            let logger = LoggerFactory.logger(subsystem: "keepalive")
+            do {
+                while !Task.isCancelled {
+                    try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                    _ = try await client.probe(timeoutSeconds: timeout)
+                }
+            } catch is CancellationError {
+                // close() was called.
+            } catch {
+                // The peer stopped answering: close so that open streams fail
+                // instead of waiting forever on a dead connection.
+                logger.error("KeepAlive failed; closing connection", metadata: ["error": "\(error)"])
+                try? await channel.close()
+            }
+        }
+    }
+
+    // MARK: - KeepAlive
+
+    /// Send one KeepAlive probe and return its round-trip time.
+    ///
+    /// Shares the KeepAlive protocol with the background loop; if a probe is
+    /// already in flight this call waits for it first.
+    ///
+    /// - Parameter timeoutSeconds: How long to wait for the response.
+    ///   Defaults to `ProtocolConfig.keepAliveTimeoutSeconds`.
+    /// - Throws: `KeepAliveError.timeout` if the peer does not answer in time,
+    ///   `KeepAliveError.cookieMismatch` on a wrong echo, or
+    ///   `KeepAliveUnavailableError` for a connection created without
+    ///   KeepAlive.
+    public func keepAlive(timeoutSeconds: Double? = nil) async throws -> Duration {
+        guard let keepAliveClient else { throw KeepAliveUnavailableError() }
+        return try await keepAliveClient.probe(timeoutSeconds: timeoutSeconds ?? keepAliveTimeoutSeconds)
     }
 
     // MARK: - Peer Sharing (§3.11)
@@ -131,10 +183,21 @@ public struct NodeToNodeConnection: Sendable {
 
     /// Close the underlying connection gracefully.
     ///
-    /// Cancels the KeepAlive probe loop (if running) and then closes the NIO
-    /// channel. Safe to call multiple times.
+    /// Cancels the KeepAlive probe loop (if running), sends KeepAlive
+    /// `MsgDone` when the protocol is idle, and then closes the NIO channel.
+    /// Safe to call multiple times.
     public func close() async {
         _keepAliveTask?.cancel()
+        if let keepAliveClient, channel.isActive {
+            // Tell the peer we are done with KeepAlive, but never let a slow
+            // peer hold up the close.
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await keepAliveClient.done() }
+                group.addTask { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+                await group.next()
+                group.cancelAll()
+            }
+        }
         try? await channel.close()
     }
 }

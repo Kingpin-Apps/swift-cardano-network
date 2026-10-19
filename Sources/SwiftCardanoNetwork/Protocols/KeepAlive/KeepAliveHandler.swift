@@ -68,7 +68,12 @@ public struct KeepAliveHandler: Sendable {
 
         while !Task.isCancelled {
             let intervalNanoseconds = UInt64(intervalSeconds * 1_000_000_000)
-            try await Task.sleep(nanoseconds: intervalNanoseconds)
+            do {
+                try await Task.sleep(nanoseconds: intervalNanoseconds)
+            } catch is CancellationError {
+                // Cancelled between probes: fall through to send `done`.
+                break
+            }
 
             guard !Task.isCancelled else { break }
 
@@ -123,9 +128,9 @@ public struct KeepAliveHandler: Sendable {
                 .recordNanoseconds(elapsedNs)
         }
 
-        // Clean shutdown: send done
+        // Clean shutdown: send done (best effort; the channel may already be closing)
         logger.debug("KeepAlive: sending done")
-        try await driver.send(.done) { state in
+        try? await driver.send(.done) { state in
             guard let s = state as? KeepAliveState else { return state }
             return try s.afterSend(.done)
         }

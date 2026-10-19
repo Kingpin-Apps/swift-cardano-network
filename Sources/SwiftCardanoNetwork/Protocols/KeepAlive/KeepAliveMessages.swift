@@ -35,3 +35,9 @@ public enum KeepAliveError: Error, Sendable {
     /// An array had an unexpected number of elements.
     case unexpectedArrayLength(Int)
 }
+
+/// Thrown by `NodeToNodeConnection.keepAlive(timeoutSeconds:)` when the
+/// connection was created without KeepAlive (`startKeepAlive: false`).
+public struct KeepAliveUnavailableError: Error, Sendable {
+    public init() {}
+}
