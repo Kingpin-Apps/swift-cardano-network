@@ -49,7 +49,7 @@ public enum CardanoNode {
         config: CardanoNetworkConfiguration = .init(),
         group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     ) async throws -> NodeToClientConnection {
-        LoggerFactory.configure(config.logging)
+        LoggerFactory.configure(fromConnection: config.logging)
         let conn = config.connection
         let proto = config.`protocol`
 
@@ -92,7 +92,7 @@ public enum CardanoNode {
         config: CardanoNetworkConfiguration = .init(),
         group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     ) async throws -> NodeToNodeConnection {
-        LoggerFactory.configure(config.logging)
+        LoggerFactory.configure(fromConnection: config.logging)
         let conn = config.connection
         let proto = config.`protocol`
 

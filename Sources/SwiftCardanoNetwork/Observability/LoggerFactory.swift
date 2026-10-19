@@ -3,7 +3,8 @@ import Logging
 
 /// Creates child `Logger` instances with a consistent label hierarchy.
 ///
-/// By default every logger writes to **standard output** at the `.info` level.
+/// By default every logger writes to **standard error** at the `.info` level, so
+/// library logs never mix with a command-line tool's own output.
 /// Call ``configure(_:)`` once at startup (before creating any connections) to change
 /// the level, label prefix, or log destination.
 ///
@@ -17,7 +18,7 @@ public enum LoggerFactory {
     nonisolated(unsafe) private static var prefix: String = "cardano-network"
     nonisolated(unsafe) private static var level: Logger.Level = .info
     nonisolated(unsafe) private static var handlerFactory: @Sendable (String) -> any LogHandler =
-        { StreamLogHandler.standardOutput(label: $0) }
+        { StreamLogHandler.standardError(label: $0) }
 
     // MARK: - Public API
 
@@ -42,6 +43,16 @@ public enum LoggerFactory {
         return log
     }
 
+    /// Apply the logging part of a connection's configuration.
+    ///
+    /// The `CardanoNode` factories call this on every connect. A configuration
+    /// left at its defaults is ignored, so it never overwrites what the host
+    /// app set up with ``configure(_:)``.
+    static func configure(fromConnection config: LoggingConfig) {
+        guard config != LoggingConfig() else { return }
+        configure(config)
+    }
+
     // MARK: - Private
 
     private static func makeHandlerFactory(
@@ -56,20 +67,20 @@ public enum LoggerFactory {
             // Route to the platform's native logging facility:
             //   macOS/iOS – Apple Unified Logging (visible in Console.app & `log stream`)
             //   Linux     – POSIX syslog (captured by systemd-journald, queryable via `journalctl`)
-            //   other     – falls back to stdout
+            //   other     – falls back to stderr
             #if canImport(Darwin)
                 return { OSLogHandler(label: $0) }
             #elseif os(Linux)
                 return { SyslogHandler(label: $0) }
             #else
-                return { StreamLogHandler.standardOutput(label: $0) }
+                return { StreamLogHandler.standardError(label: $0) }
             #endif
         default:
             // Treat any other value as a file-system path.
             let url = URL(fileURLWithPath: destination)
             return { label in
                 (try? FileLogHandler(label: label, fileURL: url))
-                    ?? StreamLogHandler.standardOutput(label: label)
+                    ?? StreamLogHandler.standardError(label: label)
             }
         }
     }
