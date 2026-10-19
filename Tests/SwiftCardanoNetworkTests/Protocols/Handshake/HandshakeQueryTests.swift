@@ -189,22 +189,35 @@ struct HandshakeQueryMockTests {
     }
 
     @Test("initiatorOnly proposes InitiatorOnly with peer sharing off")
-    func initiatorOnlyProposal() throws {
+    func initiatorOnlyProposal() {
         var proto = ProtocolConfig()
         proto.initiatorOnly = true
         proto.peerSharing = 1
-        let codec = HandshakeCodec(mode: .nodeToNode)
-        // Build the same map HandshakeClient sends and check every entry.
-        for v in proto.ntnVersions {
-            let vd = HandshakeVersionData.nodeToNode(
-                networkMagic: 1, initiatorOnly: proto.initiatorOnly,
-                peerSharing: proto.initiatorOnly ? 0 : proto.peerSharing, query: false)
-            var buf = try codec.encode(.acceptVersion(v, vd), allocator: alloc)
-            guard case .acceptVersion(_, .nodeToNode(_, let io, let ps, _)) = try codec.decode(&buf) else {
-                Issue.record("Expected NtN accept"); return
+        let map = HandshakeClient.versionMap(config: proto, mode: .nodeToNode, networkMagic: 1)
+        #expect(map.keys.sorted() == [14, 15])
+        for vd in map.values {
+            guard case .nodeToNode(_, let io, let ps, let query) = vd else {
+                Issue.record("Expected NtN version data"); return
             }
             #expect(io == true)
             #expect(ps == 0)
+            #expect(query == false)
         }
+    }
+
+    @Test("the default proposal keeps peer sharing and sets query only when asked")
+    func defaultProposal() {
+        var proto = ProtocolConfig()
+        proto.peerSharing = 1
+        let normal = HandshakeClient.versionMap(config: proto, mode: .nodeToNode, networkMagic: 1)
+        let query = HandshakeClient.versionMap(config: proto, mode: .nodeToNode, networkMagic: 1, query: true)
+        guard case .nodeToNode(_, let io, let ps, let q) = normal[15],
+              case .nodeToNode(_, _, _, let q2) = query[15] else {
+            Issue.record("Expected NtN version data"); return
+        }
+        #expect(io == false)
+        #expect(ps == 1)
+        #expect(q == false)
+        #expect(q2 == true)
     }
 }

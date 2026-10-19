@@ -8,7 +8,7 @@ import Logging
 /// Call ``configure(_:)`` once at startup (before creating any connections) to change
 /// the level, label prefix, or log destination.
 ///
-/// Because this factory uses ``Logger/init(label:factory:)`` to inject a handler
+/// Because this factory uses `Logger.init(label:factory:)` to inject a handler
 /// directly into each logger, it does **not** touch the global `LoggingSystem`
 /// bootstrap — the application remains free to configure its own log backend
 /// independently.

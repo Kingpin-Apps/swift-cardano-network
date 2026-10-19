@@ -533,7 +533,7 @@ for await event in governor.events {
 }
 ```
 
-See the [OutboundGovernor article in DocC](Sources/SwiftCardanoNetwork/SwiftCardanoNetwork.docc/Articles/OutboundGovernor.md) for the full API, configuration knobs, and a discussion of when to use the governor vs. the single-connection facade.
+See the [Using the Outbound Governor article in DocC](Sources/SwiftCardanoNetwork/SwiftCardanoNetwork.docc/Articles/UsingTheOutboundGovernor.md) for the full API, configuration knobs, and a discussion of when to use the governor vs. the single-connection facade.
 
 ---
 

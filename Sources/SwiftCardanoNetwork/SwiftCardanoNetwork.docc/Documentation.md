@@ -81,7 +81,7 @@ OutboundGovernor (multi-peer, NtN)
 ### Articles
 
 - <doc:CheckingANode>
-- <doc:OutboundGovernor>
+- <doc:UsingTheOutboundGovernor>
 
 ### Entry Points
 

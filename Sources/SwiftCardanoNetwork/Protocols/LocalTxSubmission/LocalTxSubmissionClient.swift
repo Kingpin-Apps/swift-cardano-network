@@ -43,7 +43,8 @@ public struct LocalTxSubmissionClient: Sendable {
 
     /// Submit a pre-CBOR-encoded era-tagged transaction to the node.
     ///
-    /// - Returns: `Void` on success (node accepted the transaction).
+    /// Returns normally when the node accepts the transaction.
+    ///
     /// - Throws: `LocalTxSubmissionError.rejected(_:)` if the node rejected the
     ///   transaction, or a `ProtocolError` on protocol violations.
     public func submit(_ tx: RawTransaction) async throws {

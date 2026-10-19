@@ -5,7 +5,7 @@ import Logging
 #if canImport(Darwin)
     import os
 
-    /// A ``LogHandler`` that routes messages into the Apple Unified Logging System.
+    /// A `LogHandler` that routes messages into the Apple Unified Logging System.
     ///
     /// Log entries are:
     /// - Visible in **Console.app** — filter by subsystem to narrow results.

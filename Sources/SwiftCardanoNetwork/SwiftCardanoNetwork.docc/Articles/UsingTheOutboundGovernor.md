@@ -1,4 +1,4 @@
-# Outbound Governor
+# Using the Outbound Governor
 
 A multi-peer controller for production diffusion-style workloads — bootstrap from seed peers, share peers, promote and demote, ban on misbehaviour. Pallas-network2 parity.
 
@@ -136,7 +136,7 @@ Per the spec §3.11.5 and pallas's choice, `maxErrorCount` is intentionally *str
 
 ### Discovery aggressiveness
 
-``DiscoveryConfig.highWaterMark`` (default `100`) is both the cap on the discovered pool and the per-request `MsgShareRequest(amount)` ceiling: `amount = highWaterMark - discovered.count`.
+``DiscoveryConfig/highWaterMark`` (default `100`) is both the cap on the discovered pool and the per-request `MsgShareRequest(amount)` ceiling: `amount = highWaterMark - discovered.count`.
 
 ### Handshake parameters
 

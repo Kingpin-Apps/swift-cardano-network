@@ -47,7 +47,7 @@ public struct HandshakeClient: Sendable {
             logger: logger
         )
 
-        let versions = buildVersionMap(networkMagic: networkMagic)
+        let versions = Self.versionMap(config: config, mode: mode, networkMagic: networkMagic)
 
         logger.debug("Proposing handshake versions", metadata: [
             "versions": "\(Array(versions.keys).sorted(by: >))"
@@ -121,7 +121,7 @@ public struct HandshakeClient: Sendable {
             logger: logger
         )
 
-        let versions = buildVersionMap(networkMagic: networkMagic, query: true)
+        let versions = Self.versionMap(config: config, mode: mode, networkMagic: networkMagic, query: true)
         logger.debug("Querying handshake versions", metadata: [
             "versions": "\(Array(versions.keys).sorted(by: >))"
         ])
@@ -154,7 +154,13 @@ public struct HandshakeClient: Sendable {
 
     private var networkLabel: String { mode == .nodeToNode ? "ntn" : "ntc" }
 
-    private func buildVersionMap(networkMagic: UInt32, query: Bool = false) -> [UInt16: HandshakeVersionData] {
+    /// The version map proposed for `config` and `mode`.
+    static func versionMap(
+        config: ProtocolConfig,
+        mode: HandshakeCodec.Mode,
+        networkMagic: UInt32,
+        query: Bool = false
+    ) -> [UInt16: HandshakeVersionData] {
         let versions = mode == .nodeToNode ? config.ntnVersions : config.ntcVersions
         return Dictionary(uniqueKeysWithValues: versions.map { v in
             switch mode {
