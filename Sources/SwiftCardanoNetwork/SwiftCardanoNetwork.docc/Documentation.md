@@ -40,8 +40,8 @@ try await CardanoNode.withClient(config: config) { connection in
 | LocalStateQuery | NtC | ``LocalStateQueryClient`` | Query UTxOs, protocol params, governance state, and more |
 | LocalTxMonitor | NtC | ``LocalTxMonitorClient`` | Inspect the node's local mempool |
 | TxSubmission2 | NtN | ``TxSubmission2Client`` | Pull-based transaction propagation with a remote peer |
-| Handshake | NtC + NtN | ``HandshakeClient`` | Version negotiation (automatic on connect) |
-| KeepAlive | NtN | ``KeepAliveHandler`` | Background probe loop (automatic on NtN connect) |
+| Handshake | NtC + NtN | ``HandshakeClient`` | Version negotiation (automatic on connect), or a query for every version a node supports |
+| KeepAlive | NtN | ``NodeToNodeConnection/keepAlive(timeoutSeconds:)`` | Background probe loop (automatic on NtN connect), plus one-shot round-trip probes |
 | Ping-Pong | Dummy | ``PingPongClient`` | Liveness check for testing |
 | Request-Response | Dummy | ``ReqRespClient`` | Polymorphic single-shot protocol for testing |
 
@@ -49,6 +49,7 @@ try await CardanoNode.withClient(config: config) { connection in
 
 ```
 CardanoNode (factory)
+├── queryNodeVersions() / queryClientVersions()  →  [QueriedVersion]
 ├── connectToClient()  →  NodeToClientConnection
 │       ├── chainSync       (ChainSyncClient — full EraBlocks)
 │       ├── txSubmission    (LocalTxSubmissionClient)
@@ -59,7 +60,8 @@ CardanoNode (factory)
         ├── chainSync       (ChainSyncClient — EraBlockHeaders)
         ├── blockFetch      (BlockFetchClient)
         ├── txSubmission2   (TxSubmission2Client)
-        └── peerSharing     (PeerSharingClient)
+        ├── peerSharing     (PeerSharingClient)
+        └── keepAlive()     (one-shot KeepAlive probe)
 
 OutboundGovernor (multi-peer, NtN)
 └── visitors: HandshakeBehavior, KeepAliveBehavior, DiscoveryBehavior,
@@ -78,6 +80,7 @@ OutboundGovernor (multi-peer, NtN)
 
 ### Articles
 
+- <doc:CheckingANode>
 - <doc:OutboundGovernor>
 
 ### Entry Points
@@ -101,6 +104,8 @@ OutboundGovernor (multi-peer, NtN)
 - ``ChainEvent``
 - ``EraBlockEvent``
 - ``EraHeaderEvent``
+- ``Point``
+- ``Tip``
 - ``ChainSyncError``
 
 ### Block Download
@@ -152,6 +157,7 @@ OutboundGovernor (multi-peer, NtN)
 - ``HandshakeError``
 - ``HandshakeVersionData``
 - ``NegotiatedVersion``
+- ``QueriedVersion``
 - ``NodeToNodeVersion``
 - ``NodeToClientVersion``
 - ``RefuseReason``
@@ -160,6 +166,7 @@ OutboundGovernor (multi-peer, NtN)
 
 - ``KeepAliveHandler``
 - ``KeepAliveError``
+- ``KeepAliveUnavailableError``
 
 ### Dummy Protocols
 
