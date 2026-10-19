@@ -117,6 +117,73 @@ public enum CardanoNode {
         )
     }
 
+    // MARK: - Version queries
+
+    /// Ask a remote node which Node-to-Node versions it supports.
+    ///
+    /// Opens a TCP connection, proposes `config.protocol.ntnVersions` with the
+    /// handshake `query` flag set, and closes the connection after the reply.
+    /// This is what `cardano-cli ping --mode query` does.
+    ///
+    /// - Returns: The node's version table, highest version first.
+    /// - Throws: An NIO error if the host is unreachable, or
+    ///   `HandshakeError.refused` if the node refuses (for example, on a
+    ///   network-magic mismatch).
+    public static func queryNodeVersions(
+        config: CardanoNetworkConfiguration = .init(),
+        group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
+    ) async throws -> [QueriedVersion] {
+        LoggerFactory.configure(fromConnection: config.logging)
+        let (channel, demux) = try await TCPTransport(
+            config: config.connection,
+            protocolConfig: config.`protocol`,
+            group: group
+        ).connect()
+        do {
+            let versions = try await HandshakeClient(
+                channel: channel,
+                demux: demux,
+                config: config.`protocol`,
+                mode: .nodeToNode
+            ).queryVersions(networkMagic: config.connection.networkMagic)
+            try? await channel.close()
+            return versions
+        } catch {
+            try? await channel.close()
+            throw error
+        }
+    }
+
+    /// Ask a local node which Node-to-Client versions it supports, over its
+    /// Unix socket. See ``queryNodeVersions(config:group:)``.
+    ///
+    /// - Throws: `TransportError.missingSocketPath` if no socket path is set,
+    ///   or `HandshakeError.refused` if the node refuses the proposal.
+    public static func queryClientVersions(
+        config: CardanoNetworkConfiguration = .init(),
+        group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
+    ) async throws -> [QueriedVersion] {
+        LoggerFactory.configure(fromConnection: config.logging)
+        let (channel, demux) = try await UnixSocketTransport(
+            config: config.connection,
+            protocolConfig: config.`protocol`,
+            group: group
+        ).connect()
+        do {
+            let versions = try await HandshakeClient(
+                channel: channel,
+                demux: demux,
+                config: config.`protocol`,
+                mode: .nodeToClient
+            ).queryVersions(networkMagic: config.connection.networkMagic)
+            try? await channel.close()
+            return versions
+        } catch {
+            try? await channel.close()
+            throw error
+        }
+    }
+
     // MARK: - Scoped NtC
 
     /// Open a Node-to-Client connection, run `body`, then close the connection —

@@ -83,7 +83,7 @@ struct OutboundGovernorMultiPeerTests {
             Issue.record("expected .initialized, got \(String(describing: snapshot[pid]?.connection))")
         }
         #expect(snapshot[pid]?.handshake == .accepted)
-        #expect(snapshot[pid]?.negotiatedVersion?.version == NodeToNodeVersion.v14)
+        #expect(snapshot[pid]?.negotiatedVersion?.version == NodeToNodeVersion.v15)
 
         await teardown(governor: governor, iface: iface, nodes: [node])
     }

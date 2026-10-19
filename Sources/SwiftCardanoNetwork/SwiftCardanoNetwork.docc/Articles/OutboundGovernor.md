@@ -145,7 +145,7 @@ Per the spec §3.11.5 and pallas's choice, `maxErrorCount` is intentionally *str
 ```swift
 HandshakeBehaviorConfig(
     networkMagic:    764_824_073,
-    ntnVersions:     [14, 13, 12, 11, 10, 9, 8, 7],
+    ntnVersions:     NodeToNodeVersion.supported,  // [15, 14]
     peerSharingFlag: 1,    // 0 = PeerSharingDisabled, 1 = PeerSharingEnabled (§3.11.5)
     initiatorOnly:   false
 )

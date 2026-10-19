@@ -94,7 +94,7 @@ struct IntegrationTests {
             mode: .nodeToNode
         ).negotiate(networkMagic: 764_824_073)
 
-        #expect(negotiated.version == 14)
+        #expect(negotiated.version == 15)
         guard case .nodeToNode(let magic, _, _, _) = negotiated.versionData else {
             Issue.record("Expected NtN version data")
             return

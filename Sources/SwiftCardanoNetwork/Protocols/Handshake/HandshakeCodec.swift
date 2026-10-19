@@ -6,9 +6,12 @@ import NIOCore
 /// - `ProposeVersions`: `[0, {version: versionData, ...}]`
 /// - `AcceptVersion`:   `[1, version, versionData]`
 /// - `Refuse`:          `[2, refuseReason]`
+/// - `QueryReply`:      `[3, {version: versionData, ...}]` (see `HandshakeQueryCodec`)
 ///
-/// `versionData` for NtN: `[networkMagic, diffusionMode]`
-/// `versionData` for NtC: `networkMagic` (a bare uint)
+/// `versionData` for NtN is `[networkMagic, initiatorOnly, peerSharing, query]`
+/// (v11+ adds `peerSharing`, v13+ adds `query`), with a fifth `perasSupport`
+/// bool from v16. For NtC it is `[networkMagic, query]` from v15 and a bare
+/// `networkMagic` before that.
 ///
 /// This codec implements a hand-rolled CBOR subset sufficient for the Handshake.
 /// When swift-cardano-core is integrated it should replace this implementation.
@@ -30,29 +33,20 @@ public struct HandshakeCodec: ProtocolCodec, Sendable {
         switch message {
         case .proposeVersions(let versions):
             // [0, {version: versionData, ...}]
-            // CBOR canonical (RFC 8949 §4.2.1) requires map keys in ascending
-            // bytewise order; the cardano-node handshake decoder enforces this
-            // when more than one supported version is proposed.
-            writeCBORArrayHeader(count: 2, into: &buf)
-            writeCBORUInt(0, into: &buf)
-            writeCBORMapHeader(count: versions.count, into: &buf)
-            for (version, vd) in versions.sorted(by: { $0.key < $1.key }) {
-                writeCBORUInt(UInt64(version), into: &buf)
-                writeVersionData(vd, into: &buf)
-            }
+            writeHandshakeVersionTable(tag: 0, versions.mapValues { ($0, nil) }, into: &buf)
 
         case .acceptVersion(let version, let vd):
             // [1, version, versionData]
             writeCBORArrayHeader(count: 3, into: &buf)
             writeCBORUInt(1, into: &buf)
             writeCBORUInt(UInt64(version), into: &buf)
-            writeVersionData(vd, into: &buf)
+            writeHandshakeVersionData(vd, version: version, into: &buf)
 
         case .refuse(let reason):
             // [2, refuseReason]
             writeCBORArrayHeader(count: 2, into: &buf)
             writeCBORUInt(2, into: &buf)
-            writeRefuseReason(reason, into: &buf)
+            writeHandshakeRefuseReason(reason, into: &buf)
         }
         return buf
     }
@@ -69,155 +63,287 @@ public struct HandshakeCodec: ProtocolCodec, Sendable {
         let tag = try readCBORUInt(from: &buf)
         switch tag {
         case 0:
-            let mapLen = try readCBORMapHeader(from: &buf)
-            var versions: [UInt16: HandshakeVersionData] = [:]
-            for _ in 0..<mapLen {
-                let v = UInt16(try readCBORUInt(from: &buf))
-                let vd = try readVersionData(from: &buf)
-                versions[v] = vd
-            }
-            return .proposeVersions(versions)
+            let table = try readHandshakeVersionTable(from: &buf, mode: mode)
+            return .proposeVersions(table.reduce(into: [:]) { $0[$1.version] = $1.versionData })
 
         case 1:
             let version = UInt16(try readCBORUInt(from: &buf))
-            let vd = try readVersionData(from: &buf)
+            let (vd, _) = try readHandshakeVersionData(from: &buf, mode: mode)
             return .acceptVersion(version, vd)
 
         case 2:
-            let reason = try readRefuseReason(from: &buf)
+            let reason = try readHandshakeRefuseReason(from: &buf)
             return .refuse(reason)
 
         case 3:
             // msgQueryReply — server sends back its full supported-version table.
-            // Not a valid client-state response; surface as a typed error.
+            // Not a valid response to a normal proposal; `HandshakeQueryCodec`
+            // decodes it for `HandshakeClient.queryVersions(networkMagic:)`.
             throw HandshakeError.queryReplyReceived
 
         default:
             throw HandshakeError.unknownMessageTag(tag)
         }
     }
+}
 
-    // MARK: - Private helpers: version data
+// MARK: - Query codec
 
-    private func writeVersionData(_ vd: HandshakeVersionData, into buf: inout ByteBuffer) {
-        switch vd {
-        case .nodeToNode(let magic, let initiatorOnly, let peerSharing, let query):
-            let count = query != nil ? 4 : peerSharing != nil ? 3 : 2
-            writeCBORArrayHeader(count: count, into: &buf)
+/// The messages of a handshake run in query mode.
+///
+/// Kept separate from the public `HandshakeMessage` so that adding the query
+/// reply does not change that enum.
+enum HandshakeQueryMessage: Sendable {
+    case proposeVersions([UInt16: HandshakeVersionData])
+    case acceptVersion(UInt16, HandshakeVersionData, perasSupport: Bool?)
+    case refuse(RefuseReason)
+    case queryReply([QueriedVersion])
+}
+
+/// Codec for a handshake proposed with `query = true`. A node that honours the
+/// query answers with `msgQueryReply` (tag 3) carrying its own version table.
+struct HandshakeQueryCodec: ProtocolCodec, Sendable {
+    typealias Message = HandshakeQueryMessage
+
+    let mode: HandshakeCodec.Mode
+
+    func encode(_ message: HandshakeQueryMessage, allocator: ByteBufferAllocator) throws -> ByteBuffer {
+        var buf = allocator.buffer(capacity: 256)
+        switch message {
+        case .proposeVersions(let versions):
+            writeHandshakeVersionTable(tag: 0, versions.mapValues { ($0, nil) }, into: &buf)
+        case .acceptVersion(let version, let vd, let peras):
+            writeCBORArrayHeader(count: 3, into: &buf)
+            writeCBORUInt(1, into: &buf)
+            writeCBORUInt(UInt64(version), into: &buf)
+            writeHandshakeVersionData(vd, version: version, perasSupport: peras, into: &buf)
+        case .refuse(let reason):
+            writeCBORArrayHeader(count: 2, into: &buf)
+            writeCBORUInt(2, into: &buf)
+            writeHandshakeRefuseReason(reason, into: &buf)
+        case .queryReply(let versions):
+            let table = versions.reduce(into: [UInt16: (HandshakeVersionData, Bool?)]()) {
+                $0[$1.version] = ($1.versionData, $1.perasSupport)
+            }
+            writeHandshakeVersionTable(tag: 3, table, into: &buf)
+        }
+        return buf
+    }
+
+    func decode(_ buffer: inout ByteBuffer) throws -> HandshakeQueryMessage {
+        var buf = buffer
+        defer { buffer = buf }
+        let outerLen = try readCBORArrayHeader(from: &buf)
+        guard outerLen >= 2 else { throw HandshakeError.malformedMessage }
+
+        let tag = try readCBORUInt(from: &buf)
+        switch tag {
+        case 0:
+            let table = try readHandshakeVersionTable(from: &buf, mode: mode)
+            return .proposeVersions(table.reduce(into: [:]) { $0[$1.version] = $1.versionData })
+        case 1:
+            let version = UInt16(try readCBORUInt(from: &buf))
+            let (vd, peras) = try readHandshakeVersionData(from: &buf, mode: mode)
+            return .acceptVersion(version, vd, perasSupport: peras)
+        case 2:
+            return .refuse(try readHandshakeRefuseReason(from: &buf))
+        case 3:
+            return .queryReply(try readHandshakeVersionTable(from: &buf, mode: mode))
+        default:
+            throw HandshakeError.unknownMessageTag(tag)
+        }
+    }
+}
+
+// MARK: - Version data
+
+/// NtC wire versions before v15 carry a bare network magic instead of `[magic, query]`.
+private func ntcUsesBareMagic(_ version: UInt16) -> Bool {
+    version < NodeToClientVersion.v15
+}
+
+/// Write `[tag, {version: versionData, ...}]`, keys in ascending order.
+///
+/// CBOR canonical (RFC 8949 §4.2.1) requires map keys in ascending bytewise
+/// order; the cardano-node handshake decoder enforces this when more than one
+/// version is listed.
+private func writeHandshakeVersionTable(
+    tag: UInt64,
+    _ versions: [UInt16: (HandshakeVersionData, Bool?)],
+    into buf: inout ByteBuffer
+) {
+    writeCBORArrayHeader(count: 2, into: &buf)
+    writeCBORUInt(tag, into: &buf)
+    writeCBORMapHeader(count: versions.count, into: &buf)
+    for (version, entry) in versions.sorted(by: { $0.key < $1.key }) {
+        writeCBORUInt(UInt64(version), into: &buf)
+        writeHandshakeVersionData(entry.0, version: version, perasSupport: entry.1, into: &buf)
+    }
+}
+
+/// Read a version table, sorted by version, highest first.
+private func readHandshakeVersionTable(
+    from buf: inout ByteBuffer,
+    mode: HandshakeCodec.Mode
+) throws -> [QueriedVersion] {
+    let mapLen = try readCBORMapHeader(from: &buf)
+    var versions: [QueriedVersion] = []
+    for _ in 0..<mapLen {
+        let version = UInt16(try readCBORUInt(from: &buf))
+        let (vd, peras) = try readHandshakeVersionData(from: &buf, mode: mode)
+        versions.append(QueriedVersion(version: version, versionData: vd, perasSupport: peras))
+    }
+    return versions.sorted { $0.version > $1.version }
+}
+
+/// Write the version data for `version`.
+///
+/// NtN fields are positional, so a later field forces the earlier optional
+/// ones to be written (defaulting to disabled). From v16 the `perasSupport`
+/// bool is always written, defaulting to `false`.
+private func writeHandshakeVersionData(
+    _ vd: HandshakeVersionData,
+    version: UInt16,
+    perasSupport: Bool? = nil,
+    into buf: inout ByteBuffer
+) {
+    switch vd {
+    case .nodeToNode(let magic, let initiatorOnly, let peerSharing, let query):
+        let peras: Bool? = version >= NodeToNodeVersion.v16 ? (perasSupport ?? false) : nil
+        let count = peras != nil ? 5 : query != nil ? 4 : peerSharing != nil ? 3 : 2
+        writeCBORArrayHeader(count: count, into: &buf)
+        writeCBORUInt(UInt64(magic), into: &buf)
+        writeCBORBool(initiatorOnly, into: &buf)
+        if count >= 3 { writeCBORUInt(UInt64(peerSharing ?? 0), into: &buf) }
+        if count >= 4 { writeCBORBool(query ?? false, into: &buf) }
+        if let peras { writeCBORBool(peras, into: &buf) }
+    case .nodeToClient(let magic, let query):
+        if ntcUsesBareMagic(version) {
             writeCBORUInt(UInt64(magic), into: &buf)
-            writeCBORBool(initiatorOnly, into: &buf)
-            if let ps = peerSharing { writeCBORUInt(UInt64(ps), into: &buf) }
-            if let q = query { writeCBORBool(q, into: &buf) }
-        case .nodeToClient(let magic, let query):
+        } else {
             writeCBORArrayHeader(count: 2, into: &buf)
             writeCBORUInt(UInt64(magic), into: &buf)
             writeCBORBool(query, into: &buf)
         }
     }
+}
 
-    private func readVersionData(from buf: inout ByteBuffer) throws -> HandshakeVersionData {
-        switch mode {
-        case .nodeToNode:
-            let count = try readCBORArrayHeader(from: &buf)
-            guard count >= 2 else { throw HandshakeError.malformedVersionData }
-            let magic = UInt32(try readCBORUInt(from: &buf))
-            let initiatorOnly = try readCBORBool(from: &buf)
-            let peerSharing: UInt8? = count >= 3 ? UInt8(try readCBORUInt(from: &buf)) : nil
-            let query: Bool? = count >= 4 ? try readCBORBool(from: &buf) : nil
-            return .nodeToNode(networkMagic: magic, initiatorOnly: initiatorOnly, peerSharing: peerSharing, query: query)
-        case .nodeToClient:
-            if peekIsCBORArray(buf) {
-                let count = try readCBORArrayHeader(from: &buf)
-                let magic = UInt32(try readCBORUInt(from: &buf))
-                let query = count >= 2 ? try readCBORBool(from: &buf) : false
-                return .nodeToClient(networkMagic: magic, query: query)
-            } else {
-                let magic = UInt32(try readCBORUInt(from: &buf))
-                return .nodeToClient(networkMagic: magic, query: false)
-            }
-        }
-    }
-
-    private func writeRefuseReason(_ reason: RefuseReason, into buf: inout ByteBuffer) {
-        switch reason {
-        case .versionMismatch(let versions):
-            writeCBORArrayHeader(count: 2, into: &buf)
-            writeCBORUInt(0, into: &buf)
-            writeCBORArrayHeader(count: versions.count, into: &buf)
-            versions.forEach { writeCBORUInt(UInt64($0), into: &buf) }
-        case .handshakeDecodeError(let v, let msg):
-            writeCBORArrayHeader(count: 3, into: &buf)
-            writeCBORUInt(1, into: &buf)
-            writeCBORUInt(UInt64(v), into: &buf)
-            writeCBORText(msg, into: &buf)
-        case .refused(let v, let msg):
-            writeCBORArrayHeader(count: 3, into: &buf)
-            writeCBORUInt(2, into: &buf)
-            writeCBORUInt(UInt64(v), into: &buf)
-            writeCBORText(msg, into: &buf)
-        }
-    }
-
-    private func readRefuseReason(from buf: inout ByteBuffer) throws -> RefuseReason {
+/// Read one version-data entry. Returns the v16 `perasSupport` flag separately
+/// (nil when absent) and skips any fields newer than this library knows, so a
+/// longer entry never shifts the entries after it in a version table.
+private func readHandshakeVersionData(
+    from buf: inout ByteBuffer,
+    mode: HandshakeCodec.Mode
+) throws -> (HandshakeVersionData, perasSupport: Bool?) {
+    switch mode {
+    case .nodeToNode:
         let count = try readCBORArrayHeader(from: &buf)
-        let tag = try readCBORUInt(from: &buf)
-        switch tag {
-        case 0:
-            let n = count > 1 ? try readCBORArrayHeader(from: &buf) : 0
-            var versions: [UInt16] = []
-            for _ in 0..<n { versions.append(UInt16(try readCBORUInt(from: &buf))) }
-            return .versionMismatch(versions)
-        case 1:
-            guard count == 3 else { throw HandshakeError.malformedMessage }
-            let v = UInt16(try readCBORUInt(from: &buf))
-            let msg = try readCBORText(from: &buf)
-            return .handshakeDecodeError(v, msg)
-        case 2:
-            guard count == 3 else { throw HandshakeError.malformedMessage }
-            let v = UInt16(try readCBORUInt(from: &buf))
-            let msg = try readCBORText(from: &buf)
-            return .refused(v, msg)
-        default:
-            throw HandshakeError.unknownRefuseTag(tag)
+        guard count >= 2 else { throw HandshakeError.malformedVersionData }
+        let magic = UInt32(try readCBORUInt(from: &buf))
+        let initiatorOnly = try readCBORBool(from: &buf)
+        let peerSharing: UInt8? = count >= 3 ? UInt8(try readCBORUInt(from: &buf)) : nil
+        let query: Bool? = count >= 4 ? try readCBORBool(from: &buf) : nil
+        let peras: Bool? = count >= 5 ? try readCBORBool(from: &buf) : nil
+        for _ in 5..<max(count, 5) { try skipCBORItem(from: &buf) }
+        let vd = HandshakeVersionData.nodeToNode(
+            networkMagic: magic, initiatorOnly: initiatorOnly, peerSharing: peerSharing, query: query
+        )
+        return (vd, peras)
+    case .nodeToClient:
+        if peekIsCBORArray(buf) {
+            let count = try readCBORArrayHeader(from: &buf)
+            guard count >= 1 else { throw HandshakeError.malformedVersionData }
+            let magic = UInt32(try readCBORUInt(from: &buf))
+            let query = count >= 2 ? try readCBORBool(from: &buf) : false
+            for _ in 2..<max(count, 2) { try skipCBORItem(from: &buf) }
+            return (.nodeToClient(networkMagic: magic, query: query), nil)
+        } else {
+            let magic = UInt32(try readCBORUInt(from: &buf))
+            return (.nodeToClient(networkMagic: magic, query: false), nil)
         }
+    }
+}
+
+// MARK: - Refuse reason
+
+private func writeHandshakeRefuseReason(_ reason: RefuseReason, into buf: inout ByteBuffer) {
+    switch reason {
+    case .versionMismatch(let versions):
+        writeCBORArrayHeader(count: 2, into: &buf)
+        writeCBORUInt(0, into: &buf)
+        writeCBORArrayHeader(count: versions.count, into: &buf)
+        versions.forEach { writeCBORUInt(UInt64($0), into: &buf) }
+    case .handshakeDecodeError(let v, let msg):
+        writeCBORArrayHeader(count: 3, into: &buf)
+        writeCBORUInt(1, into: &buf)
+        writeCBORUInt(UInt64(v), into: &buf)
+        writeCBORText(msg, into: &buf)
+    case .refused(let v, let msg):
+        writeCBORArrayHeader(count: 3, into: &buf)
+        writeCBORUInt(2, into: &buf)
+        writeCBORUInt(UInt64(v), into: &buf)
+        writeCBORText(msg, into: &buf)
+    }
+}
+
+private func readHandshakeRefuseReason(from buf: inout ByteBuffer) throws -> RefuseReason {
+    let count = try readCBORArrayHeader(from: &buf)
+    let tag = try readCBORUInt(from: &buf)
+    switch tag {
+    case 0:
+        let n = count > 1 ? try readCBORArrayHeader(from: &buf) : 0
+        var versions: [UInt16] = []
+        for _ in 0..<n { versions.append(UInt16(try readCBORUInt(from: &buf))) }
+        return .versionMismatch(versions)
+    case 1:
+        guard count == 3 else { throw HandshakeError.malformedMessage }
+        let v = UInt16(try readCBORUInt(from: &buf))
+        let msg = try readCBORText(from: &buf)
+        return .handshakeDecodeError(v, msg)
+    case 2:
+        guard count == 3 else { throw HandshakeError.malformedMessage }
+        let v = UInt16(try readCBORUInt(from: &buf))
+        let msg = try readCBORText(from: &buf)
+        return .refused(v, msg)
+    default:
+        throw HandshakeError.unknownRefuseTag(tag)
     }
 }
 
 // MARK: - Minimal CBOR primitives
 
-// These are used only by HandshakeCodec. Replace with swift-cardano-core when available.
+// These are used only by the handshake codecs. Replace with swift-cardano-core when available.
 
-private func writeCBORUInt(_ v: UInt64, into buf: inout ByteBuffer) {
-    if v <= 23 {
-        buf.writeInteger(UInt8(v))
-    } else if v <= 0xFF {
-        buf.writeInteger(UInt8(0x18))
-        buf.writeInteger(UInt8(v))
-    } else if v <= 0xFFFF {
-        buf.writeInteger(UInt8(0x19))
-        buf.writeInteger(UInt16(v), endianness: .big)
-    } else if v <= 0xFFFF_FFFF {
-        buf.writeInteger(UInt8(0x1A))
-        buf.writeInteger(UInt32(v), endianness: .big)
+/// Write a CBOR head: major type `major` with argument `value`, in the shortest form.
+private func writeCBORHead(major: UInt8, _ value: UInt64, into buf: inout ByteBuffer) {
+    let mt = major << 5
+    if value <= 23 {
+        buf.writeInteger(mt | UInt8(value))
+    } else if value <= 0xFF {
+        buf.writeInteger(mt | 24)
+        buf.writeInteger(UInt8(value))
+    } else if value <= 0xFFFF {
+        buf.writeInteger(mt | 25)
+        buf.writeInteger(UInt16(value), endianness: .big)
+    } else if value <= 0xFFFF_FFFF {
+        buf.writeInteger(mt | 26)
+        buf.writeInteger(UInt32(value), endianness: .big)
     } else {
-        buf.writeInteger(UInt8(0x1B))
-        buf.writeInteger(v, endianness: .big)
+        buf.writeInteger(mt | 27)
+        buf.writeInteger(value, endianness: .big)
     }
 }
 
+private func writeCBORUInt(_ v: UInt64, into buf: inout ByteBuffer) {
+    writeCBORHead(major: 0, v, into: &buf)
+}
+
 private func writeCBORArrayHeader(count: Int, into buf: inout ByteBuffer) {
-    writeCBORUInt(UInt64(count), into: &buf)
-    // Patch the major type to 4 (array).
-    let idx = buf.writerIndex - (count <= 23 ? 1 : count <= 0xFF ? 2 : count <= 0xFFFF ? 3 : 5)
-    let existing = buf.getInteger(at: idx, as: UInt8.self)!
-    buf.setInteger(existing | 0x80, at: idx)
+    writeCBORHead(major: 4, UInt64(count), into: &buf)
 }
 
 private func writeCBORMapHeader(count: Int, into buf: inout ByteBuffer) {
-    writeCBORUInt(UInt64(count), into: &buf)
-    let idx = buf.writerIndex - (count <= 23 ? 1 : count <= 0xFF ? 2 : count <= 0xFFFF ? 3 : 5)
-    let existing = buf.getInteger(at: idx, as: UInt8.self)!
-    buf.setInteger(existing | 0xA0, at: idx)
+    writeCBORHead(major: 5, UInt64(count), into: &buf)
 }
 
 private func writeCBORBool(_ v: Bool, into buf: inout ByteBuffer) {
@@ -226,10 +352,7 @@ private func writeCBORBool(_ v: Bool, into buf: inout ByteBuffer) {
 
 private func writeCBORText(_ s: String, into buf: inout ByteBuffer) {
     let bytes = Array(s.utf8)
-    writeCBORUInt(UInt64(bytes.count), into: &buf)
-    let idx = buf.writerIndex - (bytes.count <= 23 ? 1 : bytes.count <= 0xFF ? 2 : 3)
-    let existing = buf.getInteger(at: idx, as: UInt8.self)!
-    buf.setInteger(existing | 0x60, at: idx)
+    writeCBORHead(major: 3, UInt64(bytes.count), into: &buf)
     buf.writeBytes(bytes)
 }
 
@@ -246,60 +369,51 @@ private func readCBORByte(from buf: inout ByteBuffer) throws -> UInt8 {
     return b
 }
 
-private func readCBORUInt(from buf: inout ByteBuffer) throws -> UInt64 {
+/// Read a CBOR head, returning its major type and argument. Indefinite
+/// lengths (additional info 31) are rejected; the handshake never uses them.
+private func readCBORHead(from buf: inout ByteBuffer) throws -> (major: UInt8, value: UInt64) {
     let initial = try readCBORByte(from: &buf)
+    let major = initial >> 5
     let info = initial & 0x1F
     switch info {
-    case 0...23: return UInt64(info)
+    case 0...23:
+        return (major, UInt64(info))
     case 24:
         guard let v = buf.readInteger(as: UInt8.self) else { throw HandshakeError.malformedMessage }
-        return UInt64(v)
+        return (major, UInt64(v))
     case 25:
         guard let v = buf.readInteger(endianness: .big, as: UInt16.self) else { throw HandshakeError.malformedMessage }
-        return UInt64(v)
+        return (major, UInt64(v))
     case 26:
         guard let v = buf.readInteger(endianness: .big, as: UInt32.self) else { throw HandshakeError.malformedMessage }
-        return UInt64(v)
+        return (major, UInt64(v))
     case 27:
         guard let v = buf.readInteger(endianness: .big, as: UInt64.self) else { throw HandshakeError.malformedMessage }
-        return v
+        return (major, v)
     default:
         throw HandshakeError.malformedMessage
     }
+}
+
+/// Read a head of `major` type and return its argument as a length or count.
+private func readCBORLength(major: UInt8, from buf: inout ByteBuffer) throws -> Int {
+    let head = try readCBORHead(from: &buf)
+    guard head.major == major, head.value <= UInt64(Int32.max) else { throw HandshakeError.malformedMessage }
+    return Int(head.value)
+}
+
+private func readCBORUInt(from buf: inout ByteBuffer) throws -> UInt64 {
+    let head = try readCBORHead(from: &buf)
+    guard head.major == 0 else { throw HandshakeError.malformedMessage }
+    return head.value
 }
 
 private func readCBORArrayHeader(from buf: inout ByteBuffer) throws -> Int {
-    let initial = try readCBORByte(from: &buf)
-    guard (initial >> 5) == 4 else { throw HandshakeError.malformedMessage }
-    let info = initial & 0x1F
-    switch info {
-    case 0...23: return Int(info)
-    case 24:
-        guard let v = buf.readInteger(as: UInt8.self) else { throw HandshakeError.malformedMessage }
-        return Int(v)
-    case 25:
-        guard let v = buf.readInteger(endianness: .big, as: UInt16.self) else { throw HandshakeError.malformedMessage }
-        return Int(v)
-    default:
-        throw HandshakeError.malformedMessage
-    }
+    try readCBORLength(major: 4, from: &buf)
 }
 
 private func readCBORMapHeader(from buf: inout ByteBuffer) throws -> Int {
-    let initial = try readCBORByte(from: &buf)
-    guard (initial >> 5) == 5 else { throw HandshakeError.malformedMessage }
-    let info = initial & 0x1F
-    switch info {
-    case 0...23: return Int(info)
-    case 24:
-        guard let v = buf.readInteger(as: UInt8.self) else { throw HandshakeError.malformedMessage }
-        return Int(v)
-    case 25:
-        guard let v = buf.readInteger(endianness: .big, as: UInt16.self) else { throw HandshakeError.malformedMessage }
-        return Int(v)
-    default:
-        throw HandshakeError.malformedMessage
-    }
+    try readCBORLength(major: 5, from: &buf)
 }
 
 private func readCBORBool(from buf: inout ByteBuffer) throws -> Bool {
@@ -312,23 +426,36 @@ private func readCBORBool(from buf: inout ByteBuffer) throws -> Bool {
 }
 
 private func readCBORText(from buf: inout ByteBuffer) throws -> String {
-    let initial = try readCBORByte(from: &buf)
-    guard (initial >> 5) == 3 else { throw HandshakeError.malformedMessage }
-    let info = initial & 0x1F
-    let length: Int
-    switch info {
-    case 0...23: length = Int(info)
-    case 24:
-        guard let v = buf.readInteger(as: UInt8.self) else { throw HandshakeError.malformedMessage }
-        length = Int(v)
-    case 25:
-        guard let v = buf.readInteger(endianness: .big, as: UInt16.self) else { throw HandshakeError.malformedMessage }
-        length = Int(v)
+    let length = try readCBORLength(major: 3, from: &buf)
+    guard let bytes = buf.readBytes(length: length) else { throw HandshakeError.malformedMessage }
+    return String(bytes: bytes, encoding: .utf8) ?? ""
+}
+
+/// Skip one complete CBOR data item of any type.
+private func skipCBORItem(from buf: inout ByteBuffer, depth: Int = 0) throws {
+    guard depth < 64 else { throw HandshakeError.malformedMessage }
+    let head = try readCBORHead(from: &buf)
+    switch head.major {
+    case 0, 1, 7:
+        // Integers, simple values and floats keep their value in the head.
+        break
+    case 2, 3:
+        guard head.value <= UInt64(Int32.max), buf.readableBytes >= Int(head.value) else {
+            throw HandshakeError.malformedMessage
+        }
+        buf.moveReaderIndex(forwardBy: Int(head.value))
+    case 4:
+        for _ in 0..<head.value { try skipCBORItem(from: &buf, depth: depth + 1) }
+    case 5:
+        for _ in 0..<head.value {
+            try skipCBORItem(from: &buf, depth: depth + 1)
+            try skipCBORItem(from: &buf, depth: depth + 1)
+        }
+    case 6:
+        try skipCBORItem(from: &buf, depth: depth + 1)
     default:
         throw HandshakeError.malformedMessage
     }
-    guard let bytes = buf.readBytes(length: length) else { throw HandshakeError.malformedMessage }
-    return String(bytes: bytes, encoding: .utf8) ?? ""
 }
 
 // MARK: - Errors
@@ -339,6 +466,7 @@ public enum HandshakeError: Error, Sendable {
     case unknownMessageTag(UInt64)
     case unknownRefuseTag(UInt64)
     case refused(RefuseReason)
-    /// Server sent msgQueryReply (tag 3) — unexpected in the client state machine.
+    /// Server sent msgQueryReply (tag 3) in answer to a normal proposal.
+    /// Use `HandshakeClient.queryVersions(networkMagic:)` to ask for the table.
     case queryReplyReceived
 }

@@ -14,9 +14,19 @@ public enum NodeToNodeVersion {
     public static let v14: UInt16 = 14  // Conway
 }
 
-/// NtN protocol version v15 (post-Conway).
+/// NtN protocol versions after Conway.
+///
+/// v15 adds SRV support and is wire-identical to v14. v16 is experimental and
+/// adds a `perasSupport` field to the handshake version data.
 extension NodeToNodeVersion {
     public static let v15: UInt16 = 15
+    public static let v16: UInt16 = 16
+
+    /// The NtN versions proposed by default, highest first.
+    ///
+    /// cardano-node has dropped everything before v14, which has been
+    /// mandatory on mainnet since the Plomin hard fork (2025-01-29).
+    public static let supported: [UInt16] = [v15, v14]
 }
 
 /// NtC protocol version constants.
@@ -47,7 +57,8 @@ public enum NodeToClientVersion {
 
 /// The version-specific data payload exchanged during Handshake.
 public enum HandshakeVersionData: Sendable {
-    /// NtN: `[networkMagic, diffusionMode]`
+    /// NtN: `[networkMagic, initiatorOnly, peerSharing (v11+), query (v13+)]`.
+    /// The v16 `perasSupport` field is reported separately, on `QueriedVersion`.
     case nodeToNode(networkMagic: UInt32, initiatorOnly: Bool, peerSharing: UInt8?, query: Bool?)
     /// NtC: `[networkMagic, query]` (v15+) or bare `networkMagic` (v9/v14)
     case nodeToClient(networkMagic: UInt32, query: Bool = false)
@@ -83,4 +94,23 @@ public enum RefuseReason: Sendable {
 public struct NegotiatedVersion: Sendable {
     public let version: UInt16
     public let versionData: HandshakeVersionData
+}
+
+// MARK: - Query result
+
+/// One entry of the version table a node sends back when it is asked with
+/// `HandshakeClient.queryVersions(networkMagic:)`.
+public struct QueriedVersion: Sendable {
+    /// The protocol version. NtC values include bit 15, as on the wire.
+    public let version: UInt16
+    /// The node's version data for `version`.
+    public let versionData: HandshakeVersionData
+    /// The NtN v16+ `perasSupport` flag. `nil` for earlier versions and for NtC.
+    public let perasSupport: Bool?
+
+    public init(version: UInt16, versionData: HandshakeVersionData, perasSupport: Bool? = nil) {
+        self.version = version
+        self.versionData = versionData
+        self.perasSupport = perasSupport
+    }
 }

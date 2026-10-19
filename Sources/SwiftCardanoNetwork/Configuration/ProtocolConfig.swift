@@ -1,6 +1,8 @@
 public struct ProtocolConfig: Codable, Sendable {
-    /// NtN versions to propose in Handshake, highest-preferred first
-    public var ntnVersions: [UInt16] = [14, 13, 12, 11, 10, 9, 8, 7]
+    /// NtN versions to propose in Handshake, highest-preferred first.
+    ///
+    /// Defaults to `NodeToNodeVersion.supported` (v15, v14).
+    public var ntnVersions: [UInt16] = NodeToNodeVersion.supported
     /// NtC versions to propose in Handshake, highest-preferred first.
     /// Wire values include bit 15 (0x8000) per spec §3.1.
     ///
@@ -31,6 +33,15 @@ public struct ProtocolConfig: Codable, Sendable {
     /// of its own advertised value, but the **remote** peer must advertise
     /// `1` for it to run a peer-sharing server.
     public var peerSharing: UInt8 = 0
+    /// Diffusion mode advertised in the NtN handshake.
+    ///
+    /// - `false` (default) — `InitiatorAndResponder`: the connection may be
+    ///   used in both directions.
+    /// - `true` — `InitiatorOnly`: the remote must not start mini-protocols
+    ///   towards us. Right for clients that only query a node (no responder
+    ///   side). Upstream nodes also disable peer sharing with InitiatorOnly
+    ///   peers from v13.
+    public var initiatorOnly: Bool = false
 
     public init() {}
 
@@ -44,6 +55,7 @@ public struct ProtocolConfig: Codable, Sendable {
         case keepAliveIntervalSeconds
         case keepAliveTimeoutSeconds
         case peerSharing
+        case initiatorOnly
     }
 
     public init(from decoder: Decoder) throws {
@@ -60,6 +72,7 @@ public struct ProtocolConfig: Codable, Sendable {
             value.keepAliveTimeoutSeconds = v
         }
         if let v = try c.decodeIfPresent(UInt8.self, forKey: .peerSharing) { value.peerSharing = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .initiatorOnly) { value.initiatorOnly = v }
         self = value
     }
 }

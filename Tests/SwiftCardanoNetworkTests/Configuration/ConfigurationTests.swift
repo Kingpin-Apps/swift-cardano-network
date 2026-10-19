@@ -81,9 +81,9 @@ import Foundation
 @Suite("ProtocolConfig") struct ProtocolConfigTests {
     @Test func defaults() {
         let c = ProtocolConfig()
-        #expect(c.ntnVersions.first == 14)  // highest supported NtN version (Conway)
+        #expect(c.ntnVersions.first == 15)  // highest supported NtN version (SRV support)
         #expect(c.ntcVersions.first == NodeToClientVersion.v23)  // 32791 = highest known NtC
-        #expect(c.ntnVersions.last == 7)
+        #expect(c.ntnVersions.last == 14)   // Plomin; upstream dropped v7–v13
         #expect(c.ntcVersions.last == NodeToClientVersion.v9)   // 32777 = oldest known NtC
         #expect(c.ntnMaxSDUSize == 12_288)
         #expect(c.ntcMaxSDUSize == 12_288)

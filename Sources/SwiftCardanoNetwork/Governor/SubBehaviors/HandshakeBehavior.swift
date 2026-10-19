@@ -20,7 +20,7 @@ public struct HandshakeBehaviorConfig: Sendable {
 
     public init(
         networkMagic: UInt32,
-        ntnVersions: [UInt16] = [14, 13, 12, 11, 10, 9, 8, 7],
+        ntnVersions: [UInt16] = NodeToNodeVersion.supported,
         peerSharingFlag: UInt8 = 1,
         initiatorOnly: Bool = false
     ) {

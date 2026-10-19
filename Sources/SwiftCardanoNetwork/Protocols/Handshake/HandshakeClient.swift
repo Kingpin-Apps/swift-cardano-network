@@ -98,20 +98,80 @@ public struct HandshakeClient: Sendable {
         }
     }
 
+    /// Ask the node which versions it supports instead of negotiating one.
+    ///
+    /// Proposes the configured versions with `query = true`. A node that
+    /// honours the query answers with its full version table and then closes
+    /// the connection, so the channel cannot be used afterwards.
+    ///
+    /// Query needs NtN v13+ or NtC v15+. If the node accepts a version instead
+    /// of replying with its table, the single accepted version is returned.
+    ///
+    /// - Returns: The node's versions, highest first.
+    /// - Throws: `HandshakeError.refused` if the node refuses the proposal.
+    public func queryVersions(networkMagic: UInt32) async throws -> [QueriedVersion] {
+        let stream = demux.register(protocolID: MuxSDU.ProtocolID.handshake)
+        let driver = ProtocolDriver(
+            channel: channel,
+            codec: HandshakeQueryCodec(mode: mode),
+            protocolID: MuxSDU.ProtocolID.handshake,
+            initialState: HandshakeState.start,
+            inboundStream: stream,
+            protocolName: "handshake",
+            logger: logger
+        )
+
+        let versions = buildVersionMap(networkMagic: networkMagic, query: true)
+        logger.debug("Querying handshake versions", metadata: [
+            "versions": "\(Array(versions.keys).sorted(by: >))"
+        ])
+
+        try await driver.send(.proposeVersions(versions)) { _ in HandshakeState.proposed }
+        let response = try await driver.receive { message, _ in
+            switch message {
+            case .queryReply, .acceptVersion: return HandshakeState.accepted
+            case .refuse: return HandshakeState.refused
+            case .proposeVersions:
+                throw ProtocolError.invalidTransition(
+                    protocol: "handshake", state: "proposed", message: "proposeVersions"
+                )
+            }
+        }
+
+        switch response {
+        case .queryReply(let table):
+            return table
+        case .acceptVersion(let version, let vd, let peras):
+            return [QueriedVersion(version: version, versionData: vd, perasSupport: peras)]
+        case .refuse(let reason):
+            throw HandshakeError.refused(reason)
+        case .proposeVersions:
+            throw ProtocolError.invalidTransition(protocol: "handshake", state: "proposed", message: "proposeVersions")
+        }
+    }
+
     // MARK: - Helpers
 
     private var networkLabel: String { mode == .nodeToNode ? "ntn" : "ntc" }
 
-    private func buildVersionMap(networkMagic: UInt32) -> [UInt16: HandshakeVersionData] {
+    private func buildVersionMap(networkMagic: UInt32, query: Bool = false) -> [UInt16: HandshakeVersionData] {
         let versions = mode == .nodeToNode ? config.ntnVersions : config.ntcVersions
         return Dictionary(uniqueKeysWithValues: versions.map { v in
             switch mode {
             case .nodeToNode:
-                let peerSharing: UInt8? = v >= NodeToNodeVersion.v11 ? config.peerSharing : nil
-                let query: Bool? = v >= NodeToNodeVersion.v13 ? false : nil
-                return (v, HandshakeVersionData.nodeToNode(networkMagic: networkMagic, initiatorOnly: false, peerSharing: peerSharing, query: query))
+                // Upstream disables peer sharing for InitiatorOnly peers (v13+).
+                let peerSharing: UInt8? = v >= NodeToNodeVersion.v11
+                    ? (config.initiatorOnly ? 0 : config.peerSharing)
+                    : nil
+                let queryFlag: Bool? = v >= NodeToNodeVersion.v13 ? query : nil
+                return (v, HandshakeVersionData.nodeToNode(
+                    networkMagic: networkMagic,
+                    initiatorOnly: config.initiatorOnly,
+                    peerSharing: peerSharing,
+                    query: queryFlag
+                ))
             case .nodeToClient:
-                return (v, HandshakeVersionData.nodeToClient(networkMagic: networkMagic))
+                return (v, HandshakeVersionData.nodeToClient(networkMagic: networkMagic, query: query))
             }
         })
     }

@@ -41,6 +41,11 @@ struct MockNodeConfig: Sendable {
     /// per-test to negotiate v17+/v22/v23 and exercise version-conditional
     /// query encoders.  Ignored in NtN mode (`handshakeMode == .nodeToNode`).
     var maxNtcVersion: UInt16 = NodeToClientVersion.v16
+    /// When `true`, a query-mode proposal is answered with a version table
+    /// that also lists an NtN v16 entry (five-field version data, Peras on).
+    var queryReplyIncludesV16: Bool = false
+    /// When `false`, KeepAlive probes are read but never answered.
+    var keepAliveResponds: Bool = true
 
     // MARK: ChainSync
     /// Blocks to stream via ChainSync (`rollForward`), in order.
@@ -433,15 +438,15 @@ private struct MockServerRunner: Sendable {
         var payload = sdu.payload
         guard case .proposeVersions(let proposals) = try codec.decode(&payload) else { return }
 
-        // Build the supported-version set per handshake mode.  NtN: 7..14
-        // (the legacy library default).  NtC: every version up to and
-        // including `config.maxNtcVersion`.
+        // Build the supported-version set per handshake mode.  NtN: 7..15
+        // (legacy versions kept for older tests).  NtC: every version up to
+        // and including `config.maxNtcVersion`.
         let supported: Set<UInt16>
         let fallback: UInt16
         switch config.handshakeMode {
         case .nodeToNode:
-            supported = [7, 8, 9, 10, 11, 12, 13, 14]
-            fallback = 14
+            supported = [7, 8, 9, 10, 11, 12, 13, 14, 15]
+            fallback = 15
         case .nodeToClient:
             // NtC v9 / v14 / v15 are oddly-spaced legacy versions; v16+
             // are contiguous.  Advertise everything we know up to maxNtcVersion.
@@ -457,6 +462,39 @@ private struct MockServerRunner: Sendable {
             fallback = config.maxNtcVersion
         }
         let chosen = proposals.keys.filter { supported.contains($0) }.max() ?? fallback
+
+        // Query mode: answer with our own version table, like cardano-node.
+        let isQuery = proposals.values.contains {
+            switch $0 {
+            case .nodeToNode(_, _, _, let query): return query == true
+            case .nodeToClient(_, let query): return query
+            }
+        }
+        if isQuery {
+            var table: [QueriedVersion] = []
+            switch config.handshakeMode {
+            case .nodeToNode:
+                for v in [NodeToNodeVersion.v14, NodeToNodeVersion.v15] {
+                    table.append(QueriedVersion(version: v, versionData: .nodeToNode(
+                        networkMagic: config.networkMagic, initiatorOnly: false,
+                        peerSharing: config.peerSharingFlag, query: false)))
+                }
+                if config.queryReplyIncludesV16 {
+                    table.append(QueriedVersion(version: NodeToNodeVersion.v16, versionData: .nodeToNode(
+                        networkMagic: config.networkMagic, initiatorOnly: false,
+                        peerSharing: config.peerSharingFlag, query: false), perasSupport: true))
+                }
+            case .nodeToClient:
+                for v in supported.sorted() {
+                    table.append(QueriedVersion(version: v, versionData: .nodeToClient(networkMagic: config.networkMagic)))
+                }
+            }
+            try await send(
+                .queryReply(table), codec: HandshakeQueryCodec(mode: config.handshakeMode),
+                protocolID: MuxSDU.ProtocolID.handshake)
+            logger.debug("Mock: handshake query answered")
+            return
+        }
 
         let vd: HandshakeVersionData
         switch config.handshakeMode {
@@ -720,6 +758,7 @@ private struct MockServerRunner: Sendable {
             var payload = sdu.payload
             switch try codec.decode(&payload) {
             case .keepAlive(let cookie):
+                guard config.keepAliveResponds else { continue }
                 try await send(
                     .keepAliveResponse(cookie: cookie),
                     codec: codec,

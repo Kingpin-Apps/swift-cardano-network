@@ -23,7 +23,7 @@ private func neg(version: UInt16 = NodeToNodeVersion.v14, magic: UInt32 = 764_82
 
     @Test func providesDefaultVersionList() {
         let c = HandshakeBehaviorConfig(networkMagic: 1)
-        #expect(c.ntnVersions == [14, 13, 12, 11, 10, 9, 8, 7])
+        #expect(c.ntnVersions == [15, 14])
         #expect(c.peerSharingFlag == 1)
         #expect(c.initiatorOnly == false)
     }
@@ -46,7 +46,7 @@ private func neg(version: UInt16 = NodeToNodeVersion.v14, magic: UInt32 = 764_82
             Issue.record("expected .send(.handshake(.proposeVersions))"); return
         }
         #expect(p == pid)
-        #expect(versions.count == 8)   // v7..v14 in default
+        #expect(versions.count == 2)   // v15, v14 in default
     }
 
     @Test func proposedVersionDataIncludesNetworkMagic() {
