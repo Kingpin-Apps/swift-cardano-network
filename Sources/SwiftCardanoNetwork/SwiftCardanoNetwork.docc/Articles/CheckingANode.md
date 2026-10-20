@@ -39,6 +39,24 @@ for _ in 0..<4 {
 await connection.close()
 ```
 
+To report the TCP connect and the handshake separately, or give each its own timeout, do the steps yourself and wrap the result with ``NodeToNodeConnection/init(channel:demux:protocolConfig:negotiatedVersion:startKeepAlive:)``:
+
+```swift
+let (channel, demux) = try await TCPTransport(
+    config: config.connection, protocolConfig: config.protocol,
+    group: MultiThreadedEventLoopGroup.singleton
+).connect()                                        // TCP connect
+let negotiated = try await HandshakeClient(
+    channel: channel, demux: demux, config: config.protocol, mode: .nodeToNode
+).negotiate(networkMagic: config.connection.networkMagic)   // handshake
+let connection = NodeToNodeConnection(
+    channel: channel, demux: demux,
+    protocolConfig: config.protocol, negotiatedVersion: negotiated
+)
+```
+
+A busy relay can accept the TCP connection at once and then take many seconds to answer the handshake, because cardano-node delays new inbound connections once it is past its accepted-connections soft limit. Timing the steps apart tells that apart from a host that is down.
+
 Probes run one at a time, so calling `keepAlive` while the background loop is on is safe. A probe that times out throws ``KeepAliveError/timeout(cookie:elapsedNanoseconds:)``. After that the protocol state is unknown, so later probes on the same connection fail too; open a new connection to carry on.
 
 > Note: When the background loop is on and a probe fails, the connection closes itself, so open streams end with an error instead of waiting on a dead peer.

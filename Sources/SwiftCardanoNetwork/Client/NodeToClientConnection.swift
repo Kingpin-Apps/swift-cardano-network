@@ -59,9 +59,21 @@ public struct NodeToClientConnection: Sendable {
     /// LocalTxMonitor — live mempool snapshot and presence checks.
     public let txMonitor: LocalTxMonitorClient
 
-    // MARK: - Init (package-internal; use CardanoNode.connectToClient)
+    // MARK: - Init
 
-    init(channel: Channel, demux: DemuxHandler, negotiatedVersion: UInt16 = 0) {
+    /// Wrap a channel you connected and negotiated yourself.
+    ///
+    /// ``CardanoNode/connectToClient(config:group:)`` does the connect and
+    /// the handshake in one call. Do them yourself, with `UnixSocketTransport`
+    /// and ``HandshakeClient``, when you need to time or bound each step.
+    /// Create at most one connection per channel.
+    ///
+    /// - Parameters:
+    ///   - channel: A connected channel, from `UnixSocketTransport.connect()`.
+    ///   - demux: The demultiplexer returned with `channel`.
+    ///   - negotiatedVersion: The negotiated NtC wire version (with bit 15
+    ///     set). LocalStateQuery picks its query encodings from it.
+    public init(channel: Channel, demux: DemuxHandler, negotiatedVersion: UInt16 = 0) {
         self.channel = channel
         self.demux = demux
         self.negotiatedVersion = negotiatedVersion

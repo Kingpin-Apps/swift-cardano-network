@@ -76,14 +76,43 @@ public struct NodeToNodeConnection: Sendable {
     /// `keepAliveIntervalSeconds` is `0` or less.
     private let _keepAliveTask: Task<Void, Never>?
 
-    // MARK: - Init (package-internal; use CardanoNode.connectToNode)
+    // MARK: - Init
 
+    /// Wrap a channel you connected and negotiated yourself.
+    ///
+    /// ``CardanoNode/connectToNode(config:group:)`` does all three steps in
+    /// one call. Do them yourself when you need to time or bound each step
+    /// separately — for example, to tell a host that never accepts the TCP
+    /// connection from a busy node that is slow to answer the handshake:
+    ///
+    /// ```swift
+    /// let (channel, demux) = try await TCPTransport(
+    ///     config: config.connection, protocolConfig: config.protocol,
+    ///     group: MultiThreadedEventLoopGroup.singleton
+    /// ).connect()
+    /// let negotiated = try await HandshakeClient(
+    ///     channel: channel, demux: demux, config: config.protocol, mode: .nodeToNode
+    /// ).negotiate(networkMagic: config.connection.networkMagic)
+    /// let connection = NodeToNodeConnection(
+    ///     channel: channel, demux: demux,
+    ///     protocolConfig: config.protocol, negotiatedVersion: negotiated
+    /// )
+    /// ```
+    ///
+    /// Create at most one connection per channel: each mini-protocol client
+    /// registers its protocol ID with `demux`.
+    ///
     /// - Parameters:
+    ///   - channel: A connected channel, from `TCPTransport.connect()`.
+    ///   - demux: The demultiplexer returned with `channel`.
+    ///   - protocolConfig: Supplies the KeepAlive interval and timeout.
+    ///   - negotiatedVersion: The result of the NtN handshake on `channel`.
+    ///     Peer sharing needs it; pass `nil` only for handshake-less sessions.
     ///   - startKeepAlive: When `true` (the default) a KeepAlive probe loop
     ///     is started in the background. Set to `false` for connections that
     ///     only speak dummy protocols — the remote will not have a KeepAlive
     ///     responder and the probes would error.
-    init(
+    public init(
         channel: Channel,
         demux: DemuxHandler,
         protocolConfig: ProtocolConfig,

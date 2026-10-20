@@ -32,6 +32,30 @@ struct KeepAliveClientTests {
         try? await node.stop()
     }
 
+    @Test("a connection assembled from TCPTransport and HandshakeClient works")
+    func assembledFromParts() async throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        defer { shutdownEventLoopGroup(group) }
+        let node = try await MockCardanoNode(config: MockNodeConfig(), group: group)
+
+        let cfg = config(port: node.port, interval: 0)
+        let (channel, demux) = try await TCPTransport(
+            config: cfg.connection, protocolConfig: cfg.protocol, group: group
+        ).connect()
+        let negotiated = try await HandshakeClient(
+            channel: channel, demux: demux, config: cfg.protocol, mode: .nodeToNode
+        ).negotiate(networkMagic: cfg.connection.networkMagic)
+        let conn = NodeToNodeConnection(
+            channel: channel, demux: demux, protocolConfig: cfg.protocol, negotiatedVersion: negotiated
+        )
+        #expect(conn.negotiatedVersion?.version == NodeToNodeVersion.v15)
+        let rtt = try await conn.keepAlive()
+        #expect(rtt > .zero)
+
+        await conn.close()
+        try? await node.stop()
+    }
+
     @Test("concurrent probes share the protocol without an agency violation")
     func concurrentProbes() async throws {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)

@@ -184,6 +184,12 @@ OutboundGovernor (multi-peer, NtN)
 - ``Agency``
 - ``ProtocolError``
 
+### Transport
+
+- ``TCPTransport``
+- ``UnixSocketTransport``
+- ``TransportError``
+
 ### Multiplexer
 
 - ``DemuxHandler``
