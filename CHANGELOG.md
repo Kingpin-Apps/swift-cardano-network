@@ -1,3 +1,9 @@
+## 1.3.0 (2026-10-19)
+
+### Feat
+
+- **client**: public connection initializers for step-by-step connect and handshake
+
 ## 1.2.2 (2026-10-19)
 
 ### Fix
