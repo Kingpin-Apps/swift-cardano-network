@@ -284,7 +284,7 @@ struct GovernanceStateLiveTests {
 
         // Basic sanity checks on the decoded state
         #expect(state.currentPParams.txFeeFixed > 0)
-        #expect(state.constitution.anchor.anchorUrl.value.absoluteString.isEmpty == false)
+        #expect(state.constitution.anchor.anchorUrl.absoluteString.isEmpty == false)
         #expect(state.proposals.proposals.count >= 0)
 
         await conn.close()
@@ -325,7 +325,7 @@ struct RatifyStateLiveTests {
         // Sanity checks
         #expect(state.enactState.treasury >= 0)
         #expect(state.enactState.currentPParams.txFeeFixed > 0)
-        #expect(state.enactState.constitution.anchor.anchorUrl.value.absoluteString.isEmpty == false)
+        #expect(state.enactState.constitution.anchor.anchorUrl.absoluteString.isEmpty == false)
         #expect(state.delayed == false || state.delayed == true)
 
         await conn.close()
