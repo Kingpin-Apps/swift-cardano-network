@@ -226,7 +226,9 @@ public actor OutboundGovernor {
     public func demotePeer(_ pid: PeerID) async {
         guard var state = peers[pid], state.promotion != .banned else { return }
         promotionBehavior.demotePeer(pid, &state)
-        state.retryAfter = now() + promotionBehavior.config.retryDelay
+        // A longer wait after earlier failures is kept.
+        let earliest = now() + promotionBehavior.config.retryDelay
+        state.retryAfter = max(earliest, state.retryAfter ?? earliest)
         peers[pid] = state
         runVisitorsForPeer(pid) { v, st, q in v.tagged(pid, &st, &q) }
         await flushOutbound()
@@ -419,18 +421,19 @@ public actor OutboundGovernor {
     private func handleErrored(_ pid: PeerID, _ err: any Error) {
         // An error of a connection that is already finished changes nothing.
         guard var state = peers[pid], !state.awaitingClose else { return }
-        let isEstablished: Bool
         switch state.connection {
-        case .connected, .initialized: isEstablished = true
-        case .connecting:              isEstablished = false
+        case .connecting, .connected, .initialized: break
         case .new, .disconnected, .errored: return
         }
 
-        if err is PeerViolationError || err is MuxError || err is CBORError {
+        // Only what the peer's bytes prove counts towards a ban. Resets,
+        // timeouts and failed dials also happen to good peers, for example
+        // when they restart or when our own network is down.
+        if isViolation(err) {
             state.violation = true
-        } else if isEstablished, !isExpectedOnTwoWayConnection(err) {
-            // Failed dials are not counted: without a network of our own they
-            // would ban every peer.
+        } else if err is UnsupportedPeerProtocolError, handshakeBehavior.config.initiatorOnly {
+            // On a two-way connection the peer is not at fault: we offered it
+            // without having every responder.
             if state.errorCount < .max { state.errorCount += 1 }
         }
         state.connection = .errored(err)
@@ -439,10 +442,10 @@ public actor OutboundGovernor {
         recordFailureIfErrored(pid)
     }
 
-    /// We offered a two-way connection without having every responder, so the
-    /// peer is not at fault for using it.
-    private func isExpectedOnTwoWayConnection(_ err: any Error) -> Bool {
-        err is UnsupportedPeerProtocolError && !handshakeBehavior.config.initiatorOnly
+    private func isViolation(_ err: any Error) -> Bool {
+        // A segment that is cut short means the connection was lost.
+        if case MuxError.incompleteFrame = err { return false }
+        return err is PeerViolationError || err is MuxError || err is CBORError
     }
 
     private func handleDisconnected(_ pid: PeerID) {
@@ -561,6 +564,7 @@ public actor OutboundGovernor {
             // only ask if we offered it, and must wait for each reply.
             guard handshakeBehavior.config.offersPeerSharing,
                   state.isInitialized,
+                  !state.peerEndedSharing,
                   state.shareReplyDue == nil else {
                 state.violation = true
                 return
@@ -583,11 +587,16 @@ public actor OutboundGovernor {
             }
         case .done:
             // Only the side that asks may end the protocol, so this is about
-            // the peer's requests. It may not leave while a reply is due.
-            if !handshakeBehavior.config.offersPeerSharing || !state.isInitialized
-                || state.shareReplyDue != nil {
+            // the peer's requests. It may end them once, and not while a reply
+            // is due.
+            guard handshakeBehavior.config.offersPeerSharing,
+                  state.isInitialized,
+                  !state.peerEndedSharing,
+                  state.shareReplyDue == nil else {
                 state.violation = true
+                return
             }
+            state.peerEndedSharing = true
         }
     }
 

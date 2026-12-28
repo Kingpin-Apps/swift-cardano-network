@@ -242,12 +242,18 @@ private let shareRequest = AnyMiniProtocolMessage.peerSharing(.shareRequest(amou
         _ = await h.finish()
     }
 
-    @Test func repeatedErrorsOnEstablishedConnectionsBanThePeer() async {
+    @Test func lostConnectionsGiveUpTheSlotButNeverBanThePeer() async {
         let h = await Harness()
-        for expected in [PromotionTag.cold, .banned] {
+        let errors: [any Error] = [
+            SocketError(), NIOInterfaceError(description: "write timed out"),
+            MuxError.incompleteFrame, SocketError(),
+        ]
+        for (index, error) in errors.enumerated() {
             await h.open(pid(1))
-            await h.emit(.errored(pid(1), SocketError()), .disconnected(pid(1)))
-            #expect(await h.state(pid(1))?.promotion == expected)
+            await h.emit(.errored(pid(1), error), .disconnected(pid(1)))
+            #expect(await h.state(pid(1))?.promotion == .cold)
+            #expect(await h.state(pid(1))?.errorCount == 0)
+            #expect(await h.state(pid(1))?.failureCount == UInt32(index + 1))
             h.clock.advance(.seconds(200))
         }
         _ = await h.finish()
@@ -259,7 +265,10 @@ private let shareRequest = AnyMiniProtocolMessage.peerSharing(.shareRequest(amou
             await h.open(pid(1))
             await h.governor.housekeeping()
             await h.emit(.messageReceived(pid(1), .keepAlive(.keepAliveResponse(cookie: 0))))
-            await h.emit(.errored(pid(1), SocketError()), .disconnected(pid(1)))
+            await h.emit(
+                .errored(pid(1), UnsupportedPeerProtocolError(protocolID: 8)),
+                .disconnected(pid(1))
+            )
             h.clock.advance(.seconds(200))
         }
         #expect(await h.state(pid(1))?.promotion == .cold)
@@ -318,6 +327,25 @@ private let shareRequest = AnyMiniProtocolMessage.peerSharing(.shareRequest(amou
         #expect(h.commands(pid(1)) == ["disconnect"])
         await h.governor.housekeeping()
         #expect(h.commands(pid(2)) == ["connect"])
+        _ = await h.finish()
+    }
+
+    @Test func demotionDoesNotShortenALongerWait() async {
+        let h = await Harness()
+        await h.governor.includePeer(pid(1))
+        for _ in 0..<3 {                           // the last wait is 20 s
+            h.clock.advance(.seconds(200))
+            await h.governor.housekeeping()
+            await h.emit(.errored(pid(1), SocketError()), .disconnected(pid(1)))
+        }
+        await h.governor.demotePeer(pid(1))
+        _ = h.commands(pid(1))
+        h.clock.advance(.seconds(19))
+        await h.governor.housekeeping()
+        #expect(h.commands(pid(1)) == [])
+        h.clock.advance(.seconds(1))
+        await h.governor.housekeeping()
+        #expect(h.commands(pid(1)) == ["connect"])
         _ = await h.finish()
     }
 
@@ -648,6 +676,28 @@ private let shareRequest = AnyMiniProtocolMessage.peerSharing(.shareRequest(amou
         }
         #expect(h.commands(pid(1)) == ["share 5", "share 5"])
         #expect(await h.state(pid(1))?.promotion == .hot)
+        _ = await h.finish()
+    }
+
+    @Test(arguments: [AnyMiniProtocolMessage.peerSharing(.done), shareRequest])
+    func nothingMayFollowTheEndOfSharing(second: AnyMiniProtocolMessage) async {
+        let h = await Harness(initiatorOnly: false)
+        let done = AnyMiniProtocolMessage.peerSharing(.done)
+        await h.open(pid(1))
+        await h.emit(.messageReceived(pid(1), done))
+        #expect(await h.state(pid(1))?.promotion == .hot)
+
+        // A new connection starts afresh.
+        await h.emit(.disconnected(pid(1)))
+        h.clock.advance(.seconds(200))
+        await h.governor.housekeeping()
+        await h.accept(pid(1))
+        await h.emit(.messageReceived(pid(1), done))
+        #expect(await h.governor.promotionCounts().banned == 0)
+
+        await h.emit(.messageReceived(pid(1), second))
+        #expect(await h.governor.promotionCounts().banned == 1)
+        #expect(h.commands(pid(1)).last == "disconnect")
         _ = await h.finish()
     }
 

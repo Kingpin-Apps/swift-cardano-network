@@ -134,7 +134,7 @@ PromotionConfig(
 )
 ```
 
-A peer whose connection fails gives up its warm or hot slot and is tried again after the retry delay. Failed dials and timeouts never lead to a ban, because they also happen when your own network is down. Errors on an established connection raise `errorCount`; the next answered keep-alive sets it back to 0.
+A peer whose connection fails gives up its warm or hot slot and is tried again after the retry delay. Failed dials, lost connections and timeouts never lead to a ban, because they also happen to good peers and when your own network is down. `errorCount` rises when a peer starts a mini-protocol although it was told that the connection is initiator-only; the next answered keep-alive sets it back to 0.
 
 Per the spec §3.11.5 and pallas's choice, `maxErrorCount` is intentionally *strictly greater than*. A peer at the limit is not yet banned; one tick over and it is.
 

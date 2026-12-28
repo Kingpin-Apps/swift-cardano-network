@@ -31,9 +31,10 @@ public struct PeerState: @unchecked Sendable {
     /// to trigger an immediate ban.
     public var violation: Bool
 
-    /// Number of recoverable errors on established connections since the peer
-    /// last answered a keep-alive. `PromotionBehavior` bans the peer when
-    /// `errorCount > maxErrorCount`. Failed dials and timeouts are not counted.
+    /// Number of errors that are the peer's fault, but are no reason for an
+    /// immediate ban, since it last answered a keep-alive. `PromotionBehavior`
+    /// bans the peer when `errorCount > maxErrorCount`. Failed dials, lost
+    /// connections and timeouts are not counted; see `failureCount`.
     public var errorCount: UInt32
 
     /// Last time a message was observed from this peer, for diagnostic purposes.
@@ -85,6 +86,10 @@ public struct PeerState: @unchecked Sendable {
     /// `nil` if no reply is due. The peer must wait for the reply before it
     /// sends another request.
     public internal(set) var shareReplyDue: UInt8? = nil
+
+    /// `true` once the peer has ended its side of peer sharing. It may not send
+    /// anything more there on this connection.
+    public internal(set) var peerEndedSharing: Bool = false
 
     /// Number that the governor gave to the current connection. Commands made
     /// for an earlier connection to the same peer are recognised by it.
@@ -176,6 +181,7 @@ extension PeerState {
         lastHandshakeRefusal      = nil
         peerSharingRequested      = nil
         shareReplyDue             = nil
+        peerEndedSharing          = false
         awaitingClose             = false
         hasAnsweredKeepAlive      = false
         handshakeSentAt           = nil

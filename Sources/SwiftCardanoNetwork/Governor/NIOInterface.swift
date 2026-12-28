@@ -14,6 +14,10 @@ public struct NIOInterfaceLimits: Sendable, Equatable {
     /// Most bytes that may wait to be written to one peer. A peer that passes
     /// this limit is disconnected.
     public var maxPendingWriteBytes: Int
+    /// Most messages of one peer that may wait for the reader of `events`. A
+    /// peer that passes this limit is disconnected. Reading from the peer
+    /// already pauses when an eighth of this number waits.
+    public var maxPendingMessages: Int
     /// Most dials that may run at the same time. Further dials wait.
     public var maxConcurrentDials: Int
 
@@ -21,11 +25,13 @@ public struct NIOInterfaceLimits: Sendable, Equatable {
         connectTimeout: Duration = .seconds(10),
         writeTimeout: Duration = .seconds(10),
         maxPendingWriteBytes: Int = 1_048_576,
+        maxPendingMessages: Int = 4_096,
         maxConcurrentDials: Int = 16
     ) {
         self.connectTimeout = connectTimeout
         self.writeTimeout = writeTimeout
         self.maxPendingWriteBytes = maxPendingWriteBytes
+        self.maxPendingMessages = maxPendingMessages
         self.maxConcurrentDials = maxConcurrentDials
     }
 }
@@ -64,7 +70,7 @@ public final class NIOInterface: Interface, @unchecked Sendable {
     private var runningDials = 0
     private var isClosed = false
 
-    private let eventsContinuation: AsyncStream<InterfaceEvent>.Continuation
+    private let eventQueue: EventQueue
     public let events: AsyncStream<InterfaceEvent>
 
     /// - Parameters:
@@ -85,7 +91,16 @@ public final class NIOInterface: Interface, @unchecked Sendable {
         self.maxSDUSize = maxSDUSize
         self.limits = limits
         self.logger = logger
-        (self.events, self.eventsContinuation) = AsyncStream.makeStream()
+
+        // The stream takes each event from the queue only when it is asked for
+        // one, so the interface knows how many messages of a peer still wait.
+        let queue = EventQueue()
+        self.eventQueue = queue
+        self.events = AsyncStream(
+            unfolding: { await queue.next() },
+            onCancel: { queue.finish(discarding: true) }
+        )
+        queue.onMessageTaken = { [weak self] in self?.messageTaken(from: $0) }
     }
 
     /// Close every tracked connection and finish the public events stream.
@@ -99,7 +114,7 @@ public final class NIOInterface: Interface, @unchecked Sendable {
         for channel in channels {
             try? await channel.close().get()
         }
-        eventsContinuation.finish()
+        eventQueue.finish()
     }
 
     // MARK: - Interface
@@ -131,6 +146,9 @@ public final class NIOInterface: Interface, @unchecked Sendable {
         /// The channel that won the dial.
         var channel: Channel?
         var pendingWriteBytes = 0
+        /// Messages that the reader of `events` has not taken yet.
+        var pendingMessages = 0
+        var isReadingPaused = false
 
         init(pid: PeerID) { self.pid = pid }
     }
@@ -145,9 +163,9 @@ public final class NIOInterface: Interface, @unchecked Sendable {
             connections.removeValue(forKey: conn.pid)
         }
         if let error {
-            eventsContinuation.yield(.errored(conn.pid, error))
+            eventQueue.append(.errored(conn.pid, error))
         }
-        eventsContinuation.yield(.disconnected(conn.pid))
+        eventQueue.append(.disconnected(conn.pid))
         defer { conn.channels.removeAll() }
         return conn.channels
     }
@@ -164,10 +182,37 @@ public final class NIOInterface: Interface, @unchecked Sendable {
     }
 
     fileprivate func deliver(_ message: AnyMiniProtocolMessage, from conn: PeerConnection) {
-        lock.withLock {
-            guard conn.phase == .open else { return }
-            eventsContinuation.yield(.messageReceived(conn.pid, message))
+        // Runs on the channel's event loop, so a pause takes effect before the
+        // resume that `messageTaken` may request at the same time.
+        let (isFlooding, channelToPause) = lock.withLock { () -> (Bool, Channel?) in
+            guard conn.phase == .open else { return (false, nil) }
+            guard conn.pendingMessages < limits.maxPendingMessages else { return (true, nil) }
+            conn.pendingMessages += 1
+            eventQueue.append(.messageReceived(conn.pid, message), from: conn)
+            guard !conn.isReadingPaused, conn.pendingMessages > pauseMark else {
+                return (false, nil)
+            }
+            conn.isReadingPaused = true
+            return (false, conn.channel)
         }
+        if isFlooding {
+            finish(conn, error: NIOInterfaceError(description: "too many messages wait to be handled"))
+        }
+        channelToPause?.setOption(ChannelOptions.autoRead, value: false).whenFailure { _ in }
+    }
+
+    /// Pause above this number of waiting messages, resume at half of it.
+    private var pauseMark: Int { max(1, limits.maxPendingMessages / 8) }
+
+    private func messageTaken(from conn: PeerConnection) {
+        let channelToResume = lock.withLock { () -> Channel? in
+            conn.pendingMessages -= 1
+            guard conn.phase == .open, conn.isReadingPaused,
+                  conn.pendingMessages <= pauseMark / 2 else { return nil }
+            conn.isReadingPaused = false
+            return conn.channel
+        }
+        channelToResume?.setOption(ChannelOptions.autoRead, value: true).whenFailure { _ in }
     }
 
     // MARK: - Connect
@@ -257,7 +302,7 @@ public final class NIOInterface: Interface, @unchecked Sendable {
                 conn.phase = .open
                 conn.channel = channel
                 conn.channels = [channel]
-                eventsContinuation.yield(.connected(conn.pid))
+                eventQueue.append(.connected(conn.pid))
                 return true
             }
             guard isOpen else {
@@ -379,6 +424,59 @@ public final class NIOInterface: Interface, @unchecked Sendable {
     }
 }
 
+// MARK: - Event queue
+
+/// The events that wait for the reader of `NIOInterface.events`. Tells the
+/// interface when a peer's message is taken.
+private final class EventQueue: @unchecked Sendable {
+    private typealias Entry = (event: InterfaceEvent, sender: NIOInterface.PeerConnection?)
+
+    private let lock = NSLock()
+    private var entries: CircularBuffer<Entry> = []
+    private var readers: CircularBuffer<CheckedContinuation<Entry?, Never>> = []
+    private var isFinished = false
+
+    /// Set once, before the queue is used.
+    var onMessageTaken: (@Sendable (NIOInterface.PeerConnection) -> Void)?
+
+    /// `sender` is given for messages only.
+    func append(_ event: InterfaceEvent, from sender: NIOInterface.PeerConnection? = nil) {
+        let entry: Entry = (event, sender)
+        let reader = lock.withLock { () -> CheckedContinuation<Entry?, Never>? in
+            guard !isFinished else { return nil }
+            if let reader = readers.popFirst() { return reader }
+            entries.append(entry)
+            return nil
+        }
+        reader?.resume(returning: entry)
+    }
+
+    /// The next event, or `nil` after the last one.
+    func next() async -> InterfaceEvent? {
+        let entry = await withCheckedContinuation { (reader: CheckedContinuation<Entry?, Never>) in
+            let ready = lock.withLock { () -> Entry?? in
+                if let first = entries.popFirst() { return .some(first) }
+                if isFinished { return .some(nil) }
+                readers.append(reader)
+                return nil
+            }
+            if let ready { reader.resume(returning: ready) }
+        }
+        if let sender = entry?.sender { onMessageTaken?(sender) }
+        return entry?.event
+    }
+
+    func finish(discarding: Bool = false) {
+        let waiting = lock.withLock { () -> [CheckedContinuation<Entry?, Never>] in
+            isFinished = true
+            if discarding { entries.removeAll() }
+            defer { readers.removeAll() }
+            return Array(readers)
+        }
+        for reader in waiting { reader.resume(returning: nil) }
+    }
+}
+
 // MARK: - Inbound
 
 /// Last handler of a peer's channel. Joins the segments of each message,
@@ -422,8 +520,13 @@ private final class PeerInboundHandler: ChannelInboundHandler, @unchecked Sendab
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
-        // Framing errors come from the peer's bytes, other errors from the socket.
-        fail(error is MuxError ? PeerViolationError(error) : error)
+        // Framing errors come from the peer's bytes, other errors from the
+        // socket. A segment that is cut short means the connection was lost.
+        switch error {
+        case MuxError.incompleteFrame: fail(error)
+        case is MuxError:              fail(PeerViolationError(error))
+        default:                       fail(error)
+        }
     }
 
     private func fail(_ error: any Error) {

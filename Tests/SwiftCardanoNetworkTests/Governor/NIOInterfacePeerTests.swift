@@ -32,7 +32,19 @@ private final class RawPeer: @unchecked Sendable {
     var pid: PeerID {
         PeerID(host: "127.0.0.1", port: UInt16(server?.localAddress?.port ?? 0))
     }
+    var accepted: Int { lock.withLock { children.count } }
     var bytes: [UInt8] { lock.withLock { Array(received.readableBytesView) } }
+
+    var isOpen: Bool { lock.withLock { children.contains { $0.isActive } } }
+    var isClosed: Bool {
+        lock.withLock { !children.isEmpty && children.allSatisfy { !$0.isActive } }
+    }
+
+    func send(_ bytes: [UInt8]) {
+        for channel in lock.withLock({ children }) {
+            channel.writeAndFlush(ByteBuffer(bytes: bytes), promise: nil)
+        }
+    }
 
     func stop() async {
         for channel in lock.withLock({ children }) { try? await channel.close().get() }
@@ -297,6 +309,51 @@ struct NIOInterfaceSlowPeerTests {
         }
     }
 
+    @Test func floodOfMessagesIsCutOffWhenNobodyReadsTheEvents() async throws {
+        try await withInterface(limits: .init(maxPendingMessages: 100)) { interface, group in
+            // 4000 MsgDone in one segment
+            let flood = segment(0x000A, (0..<4_000).flatMap { _ in [0x81, 0x02] as [UInt8] })
+            let peer = try await RawPeer(group: group, sends: flood + flood)
+            await interface.dispatch(.connect(peer.pid))
+            #expect(await eventually { peer.isClosed })
+            let events = await collect(interface, until: isDisconnected)
+            #expect(events.map(label) == ["connected"]
+                + Array(repeating: "message peerSharing", count: 100) + ["errored", "disconnected"])
+            await peer.stop()
+        }
+    }
+
+    @Test func readingPausesUntilTheEventsAreTaken() async throws {
+        // Far more than the limit. The messages are large, so that one read
+        // from the socket holds only a few: the sender is held back instead of
+        // being cut off.
+        let count = 500
+        let addresses = (0..<250).flatMap { _ in
+            [0x83, 0x00, 0x1A, 0x0B, 0x00, 0x00, 0x01, 0x19, 0x0B, 0xB9] as [UInt8]
+        }
+        let message = segment(0x800A, [0x82, 0x01, 0x98, 250] + addresses)
+        try await withInterface(limits: .init(maxPendingMessages: 160)) { interface, group in
+            let peer = try await RawPeer(group: group)
+            await interface.dispatch(.connect(peer.pid))
+            _ = await collect(interface) { if case .connected = $0 { true } else { false } }
+            #expect(await eventually { peer.isOpen })
+            for _ in 0..<count {
+                peer.send(message)
+            }
+            // Nobody takes an event for a while, which is long enough to pass
+            // the limit if reading went on.
+            try await Task.sleep(for: .milliseconds(600))
+            var messages = 0
+            let events = await collect(interface) {
+                if case .messageReceived = $0 { messages += 1 }
+                return messages == count || isDisconnected($0)
+            }
+            #expect(events.count == count)
+            #expect(messages == count)
+            await peer.stop()
+        }
+    }
+
     @Test func unansweredDialTimesOutWithoutBlockingDispatch() async throws {
         let listener = try SilentListener()
         try await withInterface(limits: .init(connectTimeout: .milliseconds(500))) { interface, _ in
@@ -359,6 +416,28 @@ struct GovernorOverTCPTests {
             let state = await governor.peerSnapshot()[peer.pid]
             #expect(state?.isInitialized == !banned)
             #expect((state?.promotion == .banned) == banned)
+            await governor.stop()
+            await peer.stop()
+        }
+    }
+
+    @Test(arguments: [[UInt8](), accept])
+    func serverThatKeepsClosingIsDialledAgainAndNotBanned(sends: [UInt8]) async throws {
+        try await withInterface { interface, group in
+            let peer = try await RawPeer(group: group, sends: sends, closes: true)
+            let governor = OutboundGovernor(
+                interface: interface,
+                handshakeConfig: .init(networkMagic: 764_824_073),
+                promotionConfig: .init(retryDelay: .zero)
+            )
+            await governor.start()
+            await governor.includePeer(peer.pid)
+            for _ in 0..<2_000 where peer.accepted < 8 {
+                await governor.housekeeping()
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            #expect(peer.accepted >= 8)
+            #expect(await governor.promotionCounts().banned == 0)
             await governor.stop()
             await peer.stop()
         }
