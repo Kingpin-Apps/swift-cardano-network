@@ -123,6 +123,18 @@ final class ChainFollower: Sendable {
         self.logger = logger
     }
 
+    /// Wait for the next event and convert it. An event that cannot be converted
+    /// ends the follower.
+    func next<Event>(_ convert: (ChainEvent) throws -> Event) async throws -> Event? {
+        guard let event = try await next() else { return nil }
+        do {
+            return try convert(event)
+        } catch {
+            progress.withLock { $0.hasEnded = true }
+            throw error
+        }
+    }
+
     /// Wait for the next event. Returns `nil` once the task is cancelled, or
     /// after an error was thrown.
     func next() async throws -> ChainEvent? {

@@ -75,6 +75,7 @@ extension LocalStateQueryState {
         case (.acquiring, .acquired): return .acquired
         case (.acquiring, .failure):  return .idle
         case (.querying, .result):    return .acquired
+        case (.querying, .eraMismatch): return .acquired
         default:
             throw ProtocolError.invalidTransition(
                 protocol: "localStateQuery",

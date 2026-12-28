@@ -61,6 +61,16 @@ public struct LocalStateQueryCodec: ProtocolCodec, Sendable {
             CBORLite.writeUInt(4, into: &buf)
             writeQueryIfCurrentResult(payload: r.rawCBOR, into: &buf)
 
+        case .eraMismatch(let queryEra, let ledgerEra):
+            CBORLite.writeArrayHeader(count: 2, into: &buf)
+            CBORLite.writeUInt(4, into: &buf)
+            CBORLite.writeArrayHeader(count: 2, into: &buf)
+            for name in [queryEra, ledgerEra] {
+                CBORLite.writeArrayHeader(count: 2, into: &buf)
+                CBORLite.writeUInt(eraNames.firstIndex(of: name).map(UInt64.init) ?? 0, into: &buf)
+                CBORLite.writeText(name, into: &buf)
+            }
+
         case .release:
             CBORLite.writeArrayHeader(count: 1, into: &buf)
             CBORLite.writeUInt(5, into: &buf)
@@ -115,6 +125,7 @@ public struct LocalStateQueryCodec: ProtocolCodec, Sendable {
 
         case 4:
             guard arrayLen == 2 else { throw LocalStateQueryError.unexpectedArrayLength(arrayLen) }
+            if let mismatch = try readEraMismatch(from: &buf) { return mismatch }
             let bytes = try readQueryIfCurrentResult(from: &buf)
             return .result(RawResult(era: 0, rawCBOR: bytes))
 
@@ -189,6 +200,28 @@ public struct LocalStateQueryCodec: ProtocolCodec, Sendable {
         CBORLite.writeArrayHeader(count: 1, into: &buf)
         var src = payload
         buf.writeBuffer(&src)
+    }
+
+    private var eraNames: [String] {
+        ["Byron", "Shelley", "Allegra", "Mary", "Alonzo", "Babbage", "Conway"]
+    }
+
+    /// Read the answer `[[era, name], [era, name]]` to a query for another era:
+    /// first the era of the query, then that of the ledger. Returns `nil`, and
+    /// reads nothing, if the answer is a result.
+    private func readEraMismatch(from buf: inout ByteBuffer) throws -> LocalStateQueryMessage? {
+        var probe = buf
+        guard try CBORLite.readArrayHeader(from: &probe) == 2 else { return nil }
+        func readEraName() throws -> String {
+            let length = try CBORLite.readArrayHeader(from: &probe)
+            guard length == 2 else { throw LocalStateQueryError.unexpectedArrayLength(length) }
+            _ = try CBORLite.readUInt(from: &probe)
+            return try CBORLite.readText(from: &probe)
+        }
+        let queryEra = try readEraName()
+        let ledgerEra = try readEraName()
+        buf = probe
+        return .eraMismatch(queryEra: queryEra, ledgerEra: ledgerEra)
     }
 
     /// Unwrap the QueryIfCurrent success envelope `[[<inner value>]]` returned

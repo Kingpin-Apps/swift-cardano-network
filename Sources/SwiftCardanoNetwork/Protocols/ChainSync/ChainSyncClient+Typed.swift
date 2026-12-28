@@ -100,28 +100,17 @@ extension ChainSyncClient {
     public func follow(
         from points: [Point] = []
     ) -> AsyncThrowingStream<EraBlockEvent, Error> {
-        let rawStream: AsyncThrowingStream<ChainEvent, Error> = follow(
-            from: points
-        )
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    for try await event in rawStream {
-                        switch event {
-                        case .rollForward(let rawBlock, let tip):
-                            let eraBlock = try rawBlock.decodeEra()
-                            continuation.yield(.rollForward(eraBlock, tip))
-                        case .rollBackward(let point, let tip):
-                            continuation.yield(.rollBackward(point, tip))
-                        }
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
+        let follower = makeFollower(from: points)
+        return AsyncThrowingStream(unfolding: {
+            try await follower.next { event in
+                switch event {
+                case .rollForward(let rawBlock, let tip):
+                    return .rollForward(try rawBlock.decodeEra(), tip)
+                case .rollBackward(let point, let tip):
+                    return .rollBackward(point, tip)
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
-        }
+        })
     }
 
     /// Use this on an **NtN** connection (`NodeToNodeConnection`), which
@@ -147,27 +136,16 @@ extension ChainSyncClient {
     public func follow(
         from points: [Point] = []
     ) -> AsyncThrowingStream<EraHeaderEvent, Error> {
-        let rawStream: AsyncThrowingStream<ChainEvent, Error> = follow(
-            from: points
-        )
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    for try await event in rawStream {
-                        switch event {
-                        case .rollForward(let rawBlock, let tip):
-                            let eraHeader = try rawBlock.decodeEraHeader()
-                            continuation.yield(.rollForward(eraHeader, tip))
-                        case .rollBackward(let point, let tip):
-                            continuation.yield(.rollBackward(point, tip))
-                        }
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
+        let follower = makeFollower(from: points)
+        return AsyncThrowingStream(unfolding: {
+            try await follower.next { event in
+                switch event {
+                case .rollForward(let rawBlock, let tip):
+                    return .rollForward(try rawBlock.decodeEraHeader(), tip)
+                case .rollBackward(let point, let tip):
+                    return .rollBackward(point, tip)
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
-        }
+        })
     }
 }

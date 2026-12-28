@@ -48,4 +48,10 @@ public enum BlockFetchError: Error, Sendable {
     /// The blocks are larger together than `FetchLimits.maxBytes` allows.
     /// The connection was closed.
     case batchTooLarge(limit: Int)
+    /// The block at this place of the answer is not the one that belongs there.
+    /// The connection was closed.
+    case unexpectedBlock(index: Int)
+    /// The body of the block at this place is not the one its header names.
+    /// The connection was closed.
+    case invalidBody(index: Int)
 }

@@ -58,6 +58,8 @@ public enum LocalStateQueryMessage: Sendable {
     case failure(AcquireFailure)
     /// The result of a ledger query.
     case result(RawResult)
+    /// The query was for another era than the one of the acquired snapshot.
+    case eraMismatch(queryEra: String, ledgerEra: String)
 }
 
 // MARK: - Errors
@@ -66,6 +68,9 @@ public enum LocalStateQueryMessage: Sendable {
 public enum LocalStateQueryError: Error, Sendable {
     /// The node rejected the acquire request.
     case acquireFailed(AcquireFailure)
+    /// The query was written for another era than the ledger's at the acquired
+    /// point. Query the era first and use the matching query.
+    case eraMismatch(queryEra: String, ledgerEra: String)
     /// The CBOR message tag was not a recognised LocalStateQuery message code (0–8).
     case unknownMessageTag(UInt64)
     /// An array had an unexpected number of elements.

@@ -112,7 +112,8 @@ public final class DemuxHandler: ChannelInboundHandler, @unchecked Sendable {
                 inboundStream: queue.stream, protocolName: protocolName, logger: logger,
                 limits: .limits(protocolID: protocolID, config: config)),
             protocolName: protocolName,
-            isIdle: { $0 as? Idle == idle || $0.agency == .nobody })
+            isIdle: { $0 as? Idle == idle || $0.agency == .nobody },
+            hasQueuedData: { !queue.isEmpty })
         // Another caller may have been faster: then its session counts.
         let (session, ended) = state.withLock { state -> (ProtocolSession<Codec>, InboundQueue?) in
             if let existing = state.sessions[key] as? ProtocolSession<Codec> { return (existing, queue) }

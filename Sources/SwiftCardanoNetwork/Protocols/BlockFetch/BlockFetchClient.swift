@@ -33,7 +33,7 @@ import Dispatch
 ///   `mode: .nodeToClient`, which delivers full blocks directly.
 public struct BlockFetchClient: Sendable {
 
-    private let channel: Channel
+    let channel: Channel
     private let demux: DemuxHandler
     private let logger: Logger
 

@@ -27,12 +27,13 @@ struct MessageReassembler<Codec: ProtocolCodec>: Sendable {
     /// Take the next complete message, or return `nil` if more bytes are needed.
     ///
     /// - Parameter limit: The largest message accepted, in bytes. An unfinished
-    ///   message fails as soon as the bytes held reach the limit.
-    /// - Throws: `MessageTooLargeError`, `CBORScanError`, or the codec's error.
+    ///   message fails as soon as the bytes held reach the limit, or it announces
+    ///   a string that goes beyond it.
+    /// - Throws: `MessageTooLargeError`, `CBORError`, or the codec's error.
     mutating func next(limit: Int? = nil) throws -> Codec.Message? {
         guard buffer.readableBytes > 0 else { return nil }
         guard let length = try scanner.scan(buffer) else {
-            if let limit, buffer.readableBytes >= limit {
+            if let limit, buffer.readableBytes >= limit || scanner.minimumLength > limit {
                 throw MessageTooLargeError(limit: limit)
             }
             return nil

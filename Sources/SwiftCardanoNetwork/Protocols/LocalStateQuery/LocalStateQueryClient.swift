@@ -157,6 +157,14 @@ public struct LocalStateQueryClient: Sendable {
             return try s.afterReceive(msg)
         }
 
+        if case .eraMismatch(let queryEra, let ledgerEra) = queryResponse {
+            logger.warning("LocalStateQuery: era mismatch", metadata: [
+                "queryEra": "\(queryEra)", "ledgerEra": "\(ledgerEra)"
+            ])
+            try await release(driver: driver)
+            throw LocalStateQueryError.eraMismatch(queryEra: queryEra, ledgerEra: ledgerEra)
+        }
+
         guard case .result(let rawResult) = queryResponse else {
             throw ProtocolError.invalidTransition(
                 protocol: "localStateQuery",

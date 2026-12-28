@@ -259,7 +259,9 @@ struct HostileMessageConnectionTests {
 
     @Test("ChainSync throws for a header nested too deep")
     func nestedHeader() async throws {
+        // Complete, because the codec reads only whole messages.
         let payload = hexBytes("83 02 82 06") + [UInt8](repeating: 0x81, count: 12_284)
+            + hexBytes("00 82 80 00")
         await #expect(throws: CBORError.nestingTooDeep(limit: 64)) {
             try await ScriptedNode.withPeer(script: { _, _ in [payload] }) { peer, _ in
                 _ = try await firstEvent(peer.chainSync)

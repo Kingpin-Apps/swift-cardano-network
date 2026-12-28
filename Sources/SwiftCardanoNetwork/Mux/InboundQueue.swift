@@ -31,6 +31,9 @@ final class InboundQueue: Sendable {
         AsyncStream(unfolding: { await self.next() }, onCancel: { self.finish(discardingQueued: true) })
     }
 
+    /// Whether every segment that arrived was read.
+    var isEmpty: Bool { state.withLock { $0.segments.isEmpty } }
+
     /// Add a segment. Returns `false` if it does not fit.
     func push(_ sdu: MuxSDU) -> Bool {
         let cost = Self.cost(sdu)

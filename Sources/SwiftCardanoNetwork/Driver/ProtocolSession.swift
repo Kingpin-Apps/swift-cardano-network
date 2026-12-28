@@ -25,6 +25,7 @@ actor ProtocolSession<Codec: ProtocolCodec> {
     private let driver: ProtocolDriver<Codec>
     private let protocolName: String
     private let isIdle: @Sendable (any ProtocolState) -> Bool
+    private let hasQueuedData: @Sendable () -> Bool
 
     /// The exchange that is running, if any.
     private var current: Caller?
@@ -37,11 +38,13 @@ actor ProtocolSession<Codec: ProtocolCodec> {
     init(
         driver: ProtocolDriver<Codec>,
         protocolName: String,
-        isIdle: @escaping @Sendable (any ProtocolState) -> Bool
+        isIdle: @escaping @Sendable (any ProtocolState) -> Bool,
+        hasQueuedData: @escaping @Sendable () -> Bool = { false }
     ) {
         self.driver = driver
         self.protocolName = protocolName
         self.isIdle = isIdle
+        self.hasQueuedData = hasQueuedData
     }
 
     /// Run one exchange, after those that were started before it.
@@ -114,7 +117,8 @@ actor ProtocolSession<Codec: ProtocolCodec> {
         }
         // The remote may speak only when asked. Data that is here already
         // would be taken for the reply to the next request.
-        if await driver.hasUnreadBytes {
+        let hasUnreadBytes = await driver.hasUnreadBytes
+        if hasUnreadBytes || hasQueuedData() {
             let error = ProtocolError.invalidTransition(
                 protocol: protocolName, state: "idle", message: "unsolicited data")
             failure = error

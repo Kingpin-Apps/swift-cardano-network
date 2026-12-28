@@ -21,8 +21,8 @@ struct CBORItemScanner: Sendable {
         case chunks(major: UInt8)
     }
 
-    /// More open containers than any ledger value uses.
-    static let maxDepth = 1_024
+    /// As deep as the codecs follow, so that they decide what is too deep.
+    static let maxDepth = CBORLite.maxNestingDepth
 
     private var open: [Frame] = []
     /// Bytes from the start of the item that were already examined.
@@ -31,11 +31,17 @@ struct CBORItemScanner: Sendable {
     private var stringBytesLeft: UInt64 = 0
     private var isComplete = false
 
+    /// The item is at least this long, as far as it was read.
+    var minimumLength: UInt64 {
+        let (sum, overflow) = UInt64(offset).addingReportingOverflow(stringBytesLeft)
+        return overflow ? .max : sum
+    }
+
     /// Continue scanning `buffer`, whose reader index must be at the start of
     /// the item, and which may only have grown since the last call.
     ///
     /// - Returns: The length of the item in bytes, or `nil` if it is unfinished.
-    /// - Throws: `CBORScanError` if the bytes cannot be the start of a CBOR item.
+    /// - Throws: `CBORError` if the bytes cannot be the start of a CBOR item.
     mutating func scan(_ buffer: ByteBuffer) throws -> Int? {
         while !isComplete {
             if stringBytesLeft > 0 {
@@ -79,7 +85,7 @@ struct CBORItemScanner: Sendable {
         case 26: size = 4
         case 27: size = 8
         case 31: return Head(major: major, argument: nil, length: 1)
-        default: throw CBORScanError.malformed(byte: initial)
+        default: throw CBORError.typeMismatch(expected: "value", got: initial)
         }
         guard buffer.readableBytes - offset > size else { return nil }
         var argument: UInt64 = 0
@@ -94,9 +100,9 @@ struct CBORItemScanner: Sendable {
         // Inside an indefinite string only definite chunks and the break are allowed.
         if case .chunks(let major)? = open.last, head.major != 7 || head.argument != nil {
             guard head.major == major, let length = head.argument else {
-                throw CBORScanError.malformed(byte: head.major << 5)
+                throw CBORError.typeMismatch(expected: "value", got: head.major << 5)
             }
-            stringBytesLeft = length
+            stringBytesLeft = try checked(length)
             return
         }
 
@@ -104,7 +110,7 @@ struct CBORItemScanner: Sendable {
         case (0, .some), (1, .some), (7, .some):
             closeItem()
         case (2, let length?), (3, let length?):
-            stringBytesLeft = length
+            stringBytesLeft = try checked(length)
             if length == 0 { closeItem() }
         case (2, nil), (3, nil):
             try enter(.chunks(major: head.major))
@@ -114,7 +120,7 @@ struct CBORItemScanner: Sendable {
             try enter(.indefiniteArray)
         case (5, let count?):
             let (items, overflow) = count.multipliedReportingOverflow(by: 2)
-            guard !overflow else { throw CBORScanError.lengthOverflow }
+            guard !overflow else { throw CBORError.lengthOutOfRange(count) }
             if items == 0 { closeItem() } else { try enter(.items(items)) }
         case (5, nil):
             try enter(.indefiniteMap(expectsValue: false))
@@ -126,11 +132,17 @@ struct CBORItemScanner: Sendable {
                 open.removeLast()
                 closeItem()
             default:
-                throw CBORScanError.malformed(byte: 0xFF)
+                throw CBORError.typeMismatch(expected: "value", got: 0xFF)
             }
         default:
-            throw CBORScanError.malformed(byte: head.major << 5 | 31)
+            throw CBORError.typeMismatch(expected: "value", got: head.major << 5 | 31)
         }
+    }
+
+    /// A string that no buffer can hold will never be complete.
+    private func checked(_ length: UInt64) throws -> UInt64 {
+        guard Int(exactly: length) != nil else { throw CBORError.lengthOutOfRange(length) }
+        return length
     }
 
     // MARK: - Containers
@@ -139,7 +151,7 @@ struct CBORItemScanner: Sendable {
         // The last item of a container ends together with the container, so the
         // outer frame is not needed any more.
         while case .items(1)? = open.last { open.removeLast() }
-        guard open.count < Self.maxDepth else { throw CBORScanError.tooDeep }
+        guard open.count < Self.maxDepth else { throw CBORError.nestingTooDeep(limit: Self.maxDepth) }
         open.append(frame)
     }
 
@@ -161,11 +173,4 @@ struct CBORItemScanner: Sendable {
         }
         isComplete = true
     }
-}
-
-/// The bytes received cannot be the start of a well-formed CBOR item.
-enum CBORScanError: Error, Sendable, Equatable {
-    case malformed(byte: UInt8)
-    case lengthOverflow
-    case tooDeep
 }
