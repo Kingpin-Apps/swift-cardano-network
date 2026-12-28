@@ -1,3 +1,34 @@
+## 2.0.0 (2026-12-28)
+
+### BREAKING CHANGE
+
+- NextEpochChange has the ledger's cases, and
+HotCredentialStatus.resigned holds an optional anchor instead of a credential.
+- TxIdWithSize needs the era, and TxSubmission2Message carries
+EraTxId and EraTx.
+
+### Fix
+
+- bound abandoned batches of small blocks, and keep each probe's own time limit
+- keep honest peers connected when this side is busy or asks for less
+- keep the connection open when a mempool acquire was not sent
+- pass on raw blocks of eras after Conway
+- read the epoch state of cardano-node 11.2 and later
+- refuse a Byron block whose body is not the one in its header
+- do not ban governor peers for lost connections, and bound their events
+- make bans, failures and stale commands of governor peers take effect
+- keep one slow peer from blocking the governor's interface
+- read ledger state answers in the ledger's shapes, or throw
+- convert the tag of a full block to its era
+- read mempool transactions with their era and always give the snapshot back
+- read and write shared IPv4 addresses in the node's byte order
+- wait for the rest of a handshake message that is cut by the mux
+- speak TxSubmission2 as the reference node does
+- check fetched blocks, chain events and state query answers against the request
+- read every CBOR length, integer and nesting level without a trap
+- bound and order the exchanges of every protocol client
+- append log lines safely and apply the logging and metrics settings
+
 ## 1.3.2 (2026-11-07)
 
 ## 1.3.1 (2026-11-06)
