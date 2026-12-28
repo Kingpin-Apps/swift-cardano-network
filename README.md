@@ -13,8 +13,8 @@ Add the package to your `Package.swift`. The typed API (decoded `EraBlock`, `Tra
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Kingpin-Apps/swift-cardano-network.git", from: "1.0.0"),
-    .package(url: "https://github.com/Kingpin-Apps/swift-cardano-core.git", from: "0.3.15"),
+    .package(url: "https://github.com/Kingpin-Apps/swift-cardano-network.git", from: "2.0.0"),
+    .package(url: "https://github.com/Kingpin-Apps/swift-cardano-core.git", from: "0.12.0"),
 ],
 targets: [
     .target(
