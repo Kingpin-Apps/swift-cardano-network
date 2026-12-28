@@ -96,14 +96,34 @@ struct FullBlockEraTests {
         #expect(kinds == ["boundary", "main"])
     }
 
-    @Test("A block tag above 7 throws")
-    func unknownTag() async throws {
-        let block = [0x82, 0x08] + RecordedBlock.conway.bytes.dropFirst(2)
-        await #expect(throws: RawBlockError.unknownBlockTag(8)) { try await Self.fetch([block]) }
-        var message = ByteBuffer(bytes: Self.rollForward(block))
-        #expect(throws: RawBlockError.unknownBlockTag(8)) {
-            try ChainSyncCodec().decode(&message)
+    @Test("A block of a later era is passed on raw, and only decoding it throws", arguments: [
+        ("08", 7), ("17", 22), ("1b ffffffffffffffff", UInt64.max - 1),
+    ])
+    func laterEra(tag: String, era: UInt64) async throws {
+        let body = Array(RecordedBlock.conway.bytes.dropFirst(2))
+        let later = hexBytes("82" + tag) + body
+        let messages = [Self.rollForward(later), Self.rollForward(RecordedBlock.conway.bytes)]
+        let next = Counter()
+        let blocks = try await ScriptedNode.withClient(
+            script: { _, _ in
+                let index = next.increment()
+                return index < messages.count ? [messages[index]] : []
+            }
+        ) { client, _ in
+            let events: AsyncThrowingStream<ChainEvent, Error> = client.chainSync.follow()
+            var blocks: [RawBlock] = []
+            for try await event in events {
+                if case .rollForward(let block, _) = event { blocks.append(block) }
+                if blocks.count == 2 { break }
+            }
+            return blocks
         }
+        #expect(blocks.map(\.era) == [era, CardanoEraIndex.conway])
+        #expect(blocks.first.map { Array($0.rawCBOR.readableBytesView) } == body)
+        #expect(throws: RawBlockError.unsupportedEra(era)) { try blocks.first?.decodeEra() }
+        #expect(throws: Never.self) { try blocks.last?.decodeEra() }
+
+        await #expect(throws: RawBlockError.unsupportedEra(era)) { try await Self.fetch([later]) }
     }
 
     @Test("The era index of a node-to-node header is not changed", arguments: 0...6)
@@ -117,6 +137,13 @@ struct FullBlockEraTests {
         #expect(header.era == UInt64(era))
         #expect(Array(header.rawCBOR.readableBytesView) == [1, 2])
     }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    /// The value before it is raised.
+    func increment() -> Int { lock.withLock { defer { value += 1 }; return value } }
 }
 
 extension Array {
