@@ -22,8 +22,9 @@ extension BlockFetchClient {
     ///
     /// The answer is checked against the request: the first and the last block have
     /// the slots and hashes of the two points (a point that is `.origin` is not
-    /// compared), each block names the one before it as its predecessor, and each
-    /// body is the one that its header commits to (as in the ledger, except the shared
+    /// compared, and for a Byron block only the hash is, because its slot depends on
+    /// the epoch length of the network), each block names the one before it as its
+    /// predecessor, and each body is the one that its header commits to (as in the ledger, except the shared
     /// seed computation data of a Byron block). A peer that fails a check is
     /// disconnected. The checks do not show that the points, or blocks fetched up to
     /// `.origin`, are on the honest chain.
@@ -69,10 +70,10 @@ extension BlockFetchClient {
             if let predecessor, id.previousHash != predecessor {
                 throw BlockFetchError.unexpectedBlock(index: index)
             }
-            if index == 0, start != .origin, id.point != start {
+            if index == 0, !id.matches(start) {
                 throw BlockFetchError.unexpectedBlock(index: index)
             }
-            if index == blocks.count - 1, end != .origin, id.point != end {
+            if index == blocks.count - 1, !id.matches(end) {
                 throw BlockFetchError.unexpectedBlock(index: index)
             }
             if let block = block.block,
@@ -89,16 +90,20 @@ extension BlockFetchClient {
 
     /// What the header of a block says about its place in the chain.
     private struct BlockIdentity {
-        /// `nil` if the slot is beyond any number a point can hold.
+        /// `nil` for a Byron block, which names an epoch and a slot within it.
         let slot: UInt64?
         let hash: Data
         let previousHash: Data?
 
-        var point: Point? { slot.map { .blockPoint(slot: $0, hash: Array(hash)) } }
+        func matches(_ point: Point) -> Bool {
+            guard case .blockPoint(let slot, let hash) = point else { return true }
+            // The hash covers the slot as well.
+            return Array(self.hash) == hash && (self.slot == nil || self.slot == slot)
+        }
 
         init(_ block: EraBlock) throws {
             if case .byron(let byron) = block {
-                slot = Self.absoluteSlot(byron.header)
+                slot = nil
                 hash = try byron.hash()
                 previousHash = byron.prevHash
             } else if let block = block.block {
@@ -108,19 +113,6 @@ extension BlockFetchClient {
             } else {
                 throw BlockFetchDecodeError.unsupportedBlock
             }
-        }
-
-        /// The peer chooses the epoch, so the slot may not fit.
-        private static func absoluteSlot(_ header: ByronBlockHeader) -> UInt64? {
-            let epoch: UInt64
-            let slotInEpoch: UInt64
-            switch header {
-            case .ebb(let head): (epoch, slotInEpoch) = (head.epoch, 0)
-            case .bft(let head): (epoch, slotInEpoch) = (head.slotId.epoch, head.slotId.slot)
-            }
-            let first = epoch.multipliedReportingOverflow(by: ByronBlockHeader.mainnetEpochLength)
-            let slot = first.partialValue.addingReportingOverflow(slotInEpoch)
-            return first.overflow || slot.overflow ? nil : slot.partialValue
         }
     }
 

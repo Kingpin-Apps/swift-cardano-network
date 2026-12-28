@@ -7,12 +7,15 @@ import NIOCore
 /// Obtain an instance via `CardanoNode.connectToNode(config:group:)`.
 ///
 /// A KeepAlive probe loop is automatically started on construction and runs in
-/// the background until `close()` is called. If a probe fails (the peer stops
+/// the background until `close()` is called. The first probe is sent at once,
+/// because a relay closes a connection on which no protocol is started within a
+/// few seconds (5 in the reference node). If a probe fails (the peer stops
 /// answering), the connection is closed so that open streams end with an
 /// error instead of waiting forever. The loop only looks at KeepAlive replies.
 /// The other protocols have their own time limits, in
 /// `ProtocolConfig.replyTimeLimits`. Set
-/// `ProtocolConfig.keepAliveIntervalSeconds` to `0` to turn the loop off, and
+/// `ProtocolConfig.keepAliveIntervalSeconds` to `0` to turn the loop off, then
+/// start a protocol soon after connecting, and
 /// call `keepAlive(timeoutSeconds:)` to time a single probe.
 ///
 /// ```swift
@@ -149,8 +152,10 @@ public struct NodeToNodeConnection: Sendable {
             let logger = LoggerFactory.logger(subsystem: "keepalive")
             do {
                 while !Task.isCancelled {
+                    // A probe of the app that gave up early says nothing
+                    // about the peer, so wait for its response.
+                    _ = try await client.probe(timeoutSeconds: timeout, waitsForOwedReply: true)
                     try await Task.sleep(nanoseconds: nanoseconds(fromSeconds: interval))
-                    _ = try await client.probe(timeoutSeconds: timeout)
                 }
             } catch is CancellationError {
                 // close() was called.

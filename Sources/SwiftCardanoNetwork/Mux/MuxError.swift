@@ -14,6 +14,7 @@ public enum MuxError: Error, Sendable {
     /// example a request of its own to a client that runs no responder.
     case unexpectedDirection(protocolID: UInt16)
     /// The peer sent more than the reader of this mini-protocol took, and the
-    /// unread bytes passed the limit.
+    /// unread bytes passed the limit. For blocks that were asked for: the reader
+    /// got no time to run for `ReplyTimeLimits.blockFetchSeconds`.
     case inboundQueueFull(protocolID: UInt16, limit: Int)
 }

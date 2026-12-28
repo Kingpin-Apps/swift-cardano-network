@@ -110,11 +110,14 @@ public enum TxSubmission2Error: Error, Sendable, Equatable {
     /// The peer sent a blocking request while IDs are outstanding, or a
     /// non-blocking one while none are.
     case wrongRequestMode(blocking: Bool)
-    /// The peer asked for a transaction that is not outstanding, or twice for
-    /// the same one.
+    /// The peer asked for a transaction that is not outstanding, or again for one
+    /// that it had asked for.
     case requestedUnknownTx(TxId)
     /// The provider returned more items than it was asked for.
     case providerReturnedTooMany(count: Int, limit: Int)
+    /// The provider left out some of the transactions, and the one at `index` of
+    /// its answer cannot be matched with an ID that was asked for.
+    case providerReturnedUnknownTx(index: Int)
     /// `run(provider:)` was called again on the same connection. The protocol
     /// can run once, because it cannot be resumed after it was left.
     case alreadyStarted

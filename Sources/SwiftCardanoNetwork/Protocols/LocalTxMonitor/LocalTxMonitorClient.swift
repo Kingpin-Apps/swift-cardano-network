@@ -61,10 +61,12 @@ public struct LocalTxMonitorClient: Sendable {
     /// - Returns: The slot number of the snapshot and an array of raw transactions.
     /// - Throws: A `ProtocolError` on agency or state-machine violations.
     public func snapshot() async throws -> (slotNo: UInt64, txs: [MempoolTx]) {
-        try await withSnapshot { driver, slotNo in
+        // `withSnapshot`, but with the caller: a long enumeration ends when it leaves.
+        try await session().exchange { driver, caller in try await run({ driver, slotNo in
             // ── Enumerate transactions ────────────────────────────────────────────
             var txs: [MempoolTx] = []
             while true {
+                if caller.hasLeft { throw CancellationError() }
                 try await driver.send(.nextTx) { state in
                     guard let s = state as? LocalTxMonitorState else { return state }
                     return try s.afterSend(.nextTx)
@@ -97,7 +99,7 @@ public struct LocalTxMonitorClient: Sendable {
                 .record(Double(txs.count))
 
             return (slotNo: slotNo, txs: txs)
-        }
+        }, on: driver) }
     }
 
     /// Acquire a mempool snapshot and check whether `txId` is present.

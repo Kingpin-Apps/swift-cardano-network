@@ -1,4 +1,6 @@
+import Foundation
 import NIOCore
+import SwiftCardanoCore
 import Testing
 
 @testable import SwiftCardanoNetwork
@@ -109,6 +111,75 @@ private actor Mempool: TxSubmissionProvider {
             #expect(try await serve.value as? TxSubmission2Error == expected)
             #expect(await mempool.calls == 1)
             try await peer.waitForDisconnect()
+        }
+    }
+
+    @Test("a transaction can be asked for once until it is acknowledged")
+    func repeatedRequest() async throws {
+        try await ManualPeer.withPeer { connection, peer in
+            let mempool = Mempool([(0xaa, 5), (0xbb, 3)])
+            let serve = Task {
+                try await failure { try await connection.serveTransactions(provider: mempool) }
+            }
+            try await peer.waitFor(1, txProtocol)
+            try await peer.send(hexBytes("84 00 f5 00 02"), txProtocol)
+            try await peer.waitFor(2, txProtocol)
+            try await peer.send(Self.request(Self.id(0xaa)), txProtocol)
+            try await peer.waitFor(3, txProtocol)
+            try await peer.send(Self.request(Self.id(0xbb), Self.id(0xaa)), txProtocol)
+            #expect(try await serve.value as? TxSubmission2Error
+                == .requestedUnknownTx(Array(repeating: 0xaa, count: 32)))
+            #expect(await mempool.calls == 2)
+            try await peer.waitForDisconnect()
+        }
+    }
+
+    @Test("requests are forgotten when their ids are acknowledged")
+    func window() throws {
+        let (a, b) = (EraTxId(era: 6, id: [1]), EraTxId(era: 6, id: [2]))
+        var window = OutstandingTxIds()
+        // `a` was advertised twice, and each entry can be asked for once.
+        window.append([a, b, a])
+        #expect(throws: TxSubmission2Error.requestedUnknownTx([1])) {
+            var copy = window
+            try copy.request([a, a])
+        }
+        try window.request([a])
+        try window.acknowledge(1, requesting: 1, blocking: false)
+        try window.request([a, b])
+        #expect(throws: TxSubmission2Error.requestedUnknownTx([1])) { try window.request([a]) }
+        try window.acknowledge(2, requesting: 1, blocking: true)
+        window.append([a])
+        try window.request([a])
+    }
+
+    @Test("transactions keep their eras when the provider leaves some out")
+    func erasOfShortAnswer() throws {
+        func tx(_ fee: UInt8) throws -> (id: TxId, body: ByteBuffer) {
+            let input = [0x82, 0x58, 0x20] + [UInt8](repeating: fee, count: 32) + [0x00]
+            let bytes = [0x84, 0xa3, 0x00, 0x81] + input + [0x01, 0x80, 0x02, fee, 0xa0, 0xf5, 0xf6]
+            let id = try #require(try Transaction.fromCBOR(data: Data(bytes)).id)
+            return (Array(id.payload), ByteBuffer(bytes: bytes))
+        }
+        let (first, second, third) = (try tx(1), try tx(2), try tx(3))
+        let ids = [
+            EraTxId(era: 5, id: first.id), EraTxId(era: 6, id: second.id), EraTxId(era: 5, id: third.id),
+        ]
+        func eras(_ bodies: [ByteBuffer], _ ids: [EraTxId]) throws -> [UInt64] {
+            try TxSubmission2Client.withEras(bodies, requested: ids).map(\.era)
+        }
+        #expect(try eras([first.body, second.body, third.body], ids) == [5, 6, 5])
+        #expect(try eras([second.body, third.body], ids) == [6, 5])
+        #expect(try eras([third.body, second.body, first.body], ids) == [5, 6, 5])
+        #expect(try eras([], ids) == [])
+        // Not needed when there is one era only.
+        let opaque = ByteBuffer(bytes: [0x00])
+        #expect(try eras([opaque], [ids[0], ids[2]]) == [5])
+        #expect(throws: TxSubmission2Error.providerReturnedUnknownTx(index: 1)) {
+            try eras([second.body, opaque], ids)
+        }
+        #expect(throws: TxSubmission2Error.providerReturnedUnknownTx(index: 1)) {
+            try eras([second.body, second.body], ids)
         }
     }
 

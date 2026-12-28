@@ -1,6 +1,8 @@
+import Foundation
 import Logging
 import Metrics
 import NIOCore
+import SwiftCardanoCore
 
 /// A provider of transactions that `TxSubmission2Client` calls when the remote
 /// node requests IDs or bodies.
@@ -25,8 +27,9 @@ public protocol TxSubmissionProvider: Sendable {
 
     /// Return the raw CBOR of the requested transactions.
     ///
-    /// `ids` holds only IDs that were advertised and not acknowledged, each
-    /// once. Return a buffer for every ID, in the same order.
+    /// `ids` holds only IDs that were advertised and not acknowledged. Each
+    /// advertised ID is asked for at most once. Return the buffers in the same
+    /// order, and leave out transactions that are not available any more.
     func requestTxs(_ ids: [TxId]) async throws -> [ByteBuffer]
 }
 
@@ -142,7 +145,7 @@ public struct TxSubmission2Client: Sendable {
 
             case .requestTxs(let ids):
                 logger.debug("TxSubmission2: requestTxs", metadata: ["count": "\(ids.count)"])
-                try await closingOnViolation(driver) { try window.check(requested: ids) }
+                try await closingOnViolation(driver) { try window.request(ids) }
 
                 let bodies = try await provider.requestTxs(ids.map(\.id))
                 guard bodies.count <= ids.count else {
@@ -151,7 +154,7 @@ public struct TxSubmission2Client: Sendable {
                 }
 
                 logger.debug("TxSubmission2: replyTxs", metadata: ["count": "\(bodies.count)"])
-                let txs = zip(ids, bodies).map { EraTx(era: $0.era, rawCBOR: $1) }
+                let txs = try Self.withEras(bodies, requested: ids)
                 try await send(.replyTxs(txs), driver)
 
                 CardanoMetrics
@@ -176,6 +179,55 @@ public struct TxSubmission2Client: Sendable {
     }
 
     // MARK: - Private
+
+    /// Give each transaction the era of its ID.
+    ///
+    /// The provider may leave transactions out, so the position does not tell which
+    /// ID one belongs to. When the eras differ, the transaction's own ID does.
+    static func withEras(_ bodies: [ByteBuffer], requested ids: [EraTxId]) throws -> [EraTx] {
+        let eras = Set(ids.map(\.era))
+        if eras.count == 1, let era = eras.first {
+            return bodies.map { EraTx(era: era, rawCBOR: $0) }
+        }
+        var eraByID = Dictionary(ids.map { ($0.id, $0.era) }, uniquingKeysWith: { first, _ in first })
+        return try bodies.enumerated().map { index, body in
+            if let id = txId(of: body, eras: eras) {
+                guard let era = eraByID.removeValue(forKey: id) else {
+                    throw TxSubmission2Error.providerReturnedUnknownTx(index: index)
+                }
+                return EraTx(era: era, rawCBOR: body)
+            }
+            // Without its ID, only a complete answer says what it is.
+            guard bodies.count == ids.count else {
+                throw TxSubmission2Error.providerReturnedUnknownTx(index: index)
+            }
+            return EraTx(era: ids[index].era, rawCBOR: body)
+        }
+    }
+
+    /// The ID of a transaction, or `nil` if it cannot be read in any of `eras`.
+    private static func txId(of body: ByteBuffer, eras: Set<UInt64>) -> TxId? {
+        let data = Data(body.readableBytesView)
+        for index in eras.sorted(by: >) {
+            guard let era = ledgerEra(index),
+                let id = (try? Transaction.fromCBOR(data: data, era: era))?.id
+            else { continue }
+            return Array(id.payload)
+        }
+        return nil
+    }
+
+    private static func ledgerEra(_ index: UInt64) -> Era? {
+        switch index {
+        case CardanoEraIndex.shelley: return .shelley
+        case CardanoEraIndex.allegra: return .allegra
+        case CardanoEraIndex.mary: return .mary
+        case CardanoEraIndex.alonzo: return .alonzo
+        case CardanoEraIndex.babbage: return .babbage
+        case CardanoEraIndex.conway: return .conway
+        default: return nil
+        }
+    }
 
     private func send(
         _ message: TxSubmission2Message, _ driver: ProtocolDriver<TxSubmission2Codec>
@@ -220,7 +272,10 @@ public struct TxSubmission2Client: Sendable {
 /// The remote chooses the counts and ids of its requests, so they are checked
 /// against this before the app sees them.
 struct OutstandingTxIds {
+    /// An ID can have more than one entry, if the app advertised it again.
     private(set) var ids: [EraTxId] = []
+    /// Whether the entry at the same place in `ids` was asked for.
+    private var isRequested: [Bool] = []
 
     /// Take a request for new ids into account.
     ///
@@ -239,14 +294,25 @@ struct OutstandingTxIds {
             throw TxSubmission2Error.wrongRequestMode(blocking: blocking)
         }
         ids.removeFirst(count)
+        isRequested.removeFirst(count)
     }
 
-    mutating func append(_ new: [EraTxId]) { ids += new }
+    mutating func append(_ new: [EraTxId]) {
+        ids += new
+        isRequested += Array(repeating: false, count: new.count)
+    }
 
-    func check(requested: [EraTxId]) throws {
-        var available = Set(ids)
-        for id in requested where available.remove(id) == nil {
-            throw TxSubmission2Error.requestedUnknownTx(id.id)
+    /// Take a request for transactions into account. Each entry can be asked for
+    /// once, so that a peer cannot have the same data sent again and again.
+    mutating func request(_ requested: [EraTxId]) throws {
+        // The oldest entry of each ID that was not asked for yet.
+        var available: [EraTxId: Int] = [:]
+        for index in ids.indices.reversed() where !isRequested[index] { available[ids[index]] = index }
+        for id in requested {
+            guard let index = available.removeValue(forKey: id) else {
+                throw TxSubmission2Error.requestedUnknownTx(id.id)
+            }
+            isRequested[index] = true
         }
     }
 }

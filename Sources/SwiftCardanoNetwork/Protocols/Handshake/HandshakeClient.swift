@@ -38,7 +38,7 @@ public struct HandshakeClient: Sendable {
         let startNanos = DispatchTime.now().uptimeNanoseconds
 
         let codec = HandshakeCodec(mode: mode)
-        let stream = demux.register(protocolID: MuxSDU.ProtocolID.handshake)
+        let (stream, status) = demux.registerWithStatus(protocolID: MuxSDU.ProtocolID.handshake)
 
         let driver = ProtocolDriver(
             channel: channel,
@@ -48,7 +48,8 @@ public struct HandshakeClient: Sendable {
             inboundStream: stream,
             protocolName: "handshake",
             logger: logger,
-            limits: limits
+            limits: limits,
+            inboundStatus: status
         )
 
         let versions = Self.versionMap(config: config, mode: mode, networkMagic: networkMagic)
@@ -124,7 +125,7 @@ public struct HandshakeClient: Sendable {
     /// - Returns: The node's versions, highest first.
     /// - Throws: `HandshakeError.refused` if the node refuses the proposal.
     public func queryVersions(networkMagic: UInt32) async throws -> [QueriedVersion] {
-        let stream = demux.register(protocolID: MuxSDU.ProtocolID.handshake)
+        let (stream, status) = demux.registerWithStatus(protocolID: MuxSDU.ProtocolID.handshake)
         let driver = ProtocolDriver(
             channel: channel,
             codec: HandshakeQueryCodec(mode: mode),
@@ -133,7 +134,8 @@ public struct HandshakeClient: Sendable {
             inboundStream: stream,
             protocolName: "handshake",
             logger: logger,
-            limits: limits
+            limits: limits,
+            inboundStatus: status
         )
 
         let versions = Self.versionMap(config: config, mode: mode, networkMagic: networkMagic, query: true)

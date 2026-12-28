@@ -13,12 +13,18 @@ final class ChannelWatch: Sendable {
     }
 
     private let channel: Channel
+    private let status: InboundStatus
     private let state = Locked(State())
 
-    /// - Parameter seconds: The time limit. `nil` or `0` sets none.
-    init(channel: Channel, seconds: Double?) {
+    /// - Parameters:
+    ///   - seconds: The time limit. `nil` or `0` sets none.
+    ///   - status: Tells whether a delay is on this side; see `TimeLimit`.
+    init(channel: Channel, seconds: Double?, status: InboundStatus = InboundStatus()) {
         self.channel = channel
-        if let seconds, seconds > 0 { closeUnlessDone(within: seconds, expires: true) }
+        self.status = status
+        if let seconds, seconds > 0 {
+            closeUnlessDone(within: seconds, limit: TimeLimit(seconds: seconds))
+        }
     }
 
     /// Whether the time limit passed and the channel was closed for it.
@@ -36,14 +42,17 @@ final class ChannelWatch: Sendable {
 
     /// The caller was cancelled: give the work a short time to end cleanly.
     func cancelled() {
-        closeUnlessDone(within: 1, expires: false)
+        closeUnlessDone(within: 1, limit: nil)
     }
 
-    private func closeUnlessDone(within seconds: Double, expires: Bool) {
-        let timer = channel.eventLoop.scheduleTask(in: .fromSeconds(seconds)) { [channel, state] in
+    private func closeUnlessDone(within seconds: Double, limit: TimeLimit?) {
+        let timer = channel.eventLoop.scheduleTask(in: .fromSeconds(seconds)) { [self] in
+            if var limit, let left = limit.secondsLeft(status) {
+                return closeUnlessDone(within: left, limit: limit)
+            }
             let close = state.withLock { state in
                 guard !state.isDone else { return false }
-                if expires { state.hasExpired = true }
+                if limit != nil { state.hasExpired = true }
                 return true
             }
             if close { channel.close(promise: nil) }

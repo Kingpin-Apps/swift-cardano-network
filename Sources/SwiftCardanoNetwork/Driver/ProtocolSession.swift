@@ -17,15 +17,28 @@ actor ProtocolSession<Codec: ProtocolCodec> {
     /// Tells an exchange that nobody waits for its result any more.
     final class Caller: Sendable {
         private let left = Locked(false)
+        private let fail: @Sendable (any Error) -> Void
+
+        fileprivate init(fail: @escaping @Sendable (any Error) -> Void) {
+            self.fail = fail
+        }
+
         /// The exchange should end as soon as the protocol allows.
         var hasLeft: Bool { left.withLock { $0 } }
         fileprivate func leave() { left.withLock { $0 = true } }
+
+        /// Give the caller `error` now, while the exchange goes on to its end.
+        func leave(throwing error: any Error) {
+            leave()
+            fail(error)
+        }
     }
 
     private let driver: ProtocolDriver<Codec>
     private let protocolName: String
     private let isIdle: @Sendable (any ProtocolState) -> Bool
-    private let hasQueuedData: @Sendable () -> Bool
+    private let queue: InboundQueue?
+    private let inboundStatus: InboundStatus
 
     /// The exchange that is running, if any.
     private var current: Caller?
@@ -34,24 +47,31 @@ actor ProtocolSession<Codec: ProtocolCodec> {
     private var isTaken = false
     private var waiters: [(id: UInt64, continuation: CheckedContinuation<Void, any Error>)] = []
     private var nextWaiterID: UInt64 = 0
+    /// Counts the exchanges that ended.
+    private var endedCount = 0
 
     init(
         driver: ProtocolDriver<Codec>,
         protocolName: String,
         isIdle: @escaping @Sendable (any ProtocolState) -> Bool,
-        hasQueuedData: @escaping @Sendable () -> Bool = { false }
+        queue: InboundQueue? = nil,
+        inboundStatus: InboundStatus = InboundStatus()
     ) {
         self.driver = driver
         self.protocolName = protocolName
         self.isIdle = isIdle
-        self.hasQueuedData = hasQueuedData
+        self.queue = queue
+        self.inboundStatus = inboundStatus
     }
 
     /// Run one exchange, after those that were started before it.
     ///
     /// - Parameters:
     ///   - timeout: How long the caller waits for `body`, and the error it
-    ///     gets then. The wait for earlier exchanges does not count.
+    ///     gets then. The wait for earlier exchanges does not count, and
+    ///     neither does time in which the connection does not read.
+    ///   - turnTimeout: How long to wait while no earlier exchange ends, and the
+    ///     error that is thrown then.
     ///   - waitsForOwedReply: Wait for the reply that an abandoned exchange
     ///     still owes, instead of throwing `ProtocolError.replyPending`.
     ///   - unclaimed: Gets the output if the caller left before it was ready.
@@ -60,6 +80,7 @@ actor ProtocolSession<Codec: ProtocolCodec> {
     ///     throws an ordinary result such as a rejection.
     func exchange<Output: Sendable>(
         timeout: (seconds: Double, error: any Error)? = nil,
+        turnTimeout: (seconds: Double, error: any Error)? = nil,
         waitsForOwedReply: Bool = false,
         unclaimed: (@Sendable (Output) -> Void)? = nil,
         _ body: @escaping @Sendable (ProtocolDriver<Codec>, Caller) async throws -> Output
@@ -68,7 +89,7 @@ actor ProtocolSession<Codec: ProtocolCodec> {
         if !waitsForOwedReply, current?.hasLeft == true {
             throw ProtocolError.replyPending(protocol: protocolName)
         }
-        try await takeTurn()
+        try await takeTurn(timeout: turnTimeout)
         do {
             try await checkUsable()
         } catch {
@@ -76,9 +97,10 @@ actor ProtocolSession<Codec: ProtocolCodec> {
             throw error
         }
 
-        let caller = Caller()
-        current = caller
         let result = OneShot<Output>()
+        let caller = Caller(fail: { result.settle(.failure($0)) })
+        current = caller
+        queue?.setExpecting(true)
 
         Task {
             let outcome: Result<Output, any Error>
@@ -95,10 +117,9 @@ actor ProtocolSession<Codec: ProtocolCodec> {
         }
 
         let timer = timeout.map { timeout in
-            Task {
-                try await Task.sleep(nanoseconds: nanoseconds(fromSeconds: timeout.seconds))
-                caller.leave()
-                result.settle(.failure(timeout.error))
+            Task { [inboundStatus] in
+                try await TimeLimit.sleep(seconds: timeout.seconds, status: inboundStatus)
+                caller.leave(throwing: timeout.error)
             }
         }
         defer { timer?.cancel() }
@@ -118,7 +139,7 @@ actor ProtocolSession<Codec: ProtocolCodec> {
         // The remote may speak only when asked. Data that is here already
         // would be taken for the reply to the next request.
         let hasUnreadBytes = await driver.hasUnreadBytes
-        if hasUnreadBytes || hasQueuedData() {
+        if hasUnreadBytes || queue?.isEmpty == false {
             let error = ProtocolError.invalidTransition(
                 protocol: protocolName, state: "idle", message: "unsolicited data")
             failure = error
@@ -138,18 +159,33 @@ actor ProtocolSession<Codec: ProtocolCodec> {
             }
         }
         current = nil
+        queue?.setExpecting(false)
+        endedCount += 1
         giveTurn()
     }
 
     // MARK: - One at a time
 
-    private func takeTurn() async throws {
+    private func takeTurn(timeout: (seconds: Double, error: any Error)?) async throws {
         guard isTaken else {
             isTaken = true
             return
         }
         let id = nextWaiterID
         nextWaiterID += 1
+        let timer = timeout.map { timeout in
+            Task { [inboundStatus, endedCount] in
+                var seen = endedCount
+                while true {
+                    try await TimeLimit.sleep(seconds: timeout.seconds, status: inboundStatus)
+                    // Somebody else got an answer: the peer is alive.
+                    let count = self.endedCount
+                    if count == seen { return self.stopWaiting(id, timeout.error) }
+                    seen = count
+                }
+            }
+        }
+        defer { timer?.cancel() }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation {
                 (continuation: CheckedContinuation<Void, any Error>) in
@@ -160,7 +196,7 @@ actor ProtocolSession<Codec: ProtocolCodec> {
                 }
             }
         } onCancel: {
-            Task { await self.stopWaiting(id) }
+            Task { await self.stopWaiting(id, CancellationError()) }
         }
     }
 
@@ -172,8 +208,8 @@ actor ProtocolSession<Codec: ProtocolCodec> {
         }
     }
 
-    private func stopWaiting(_ id: UInt64) {
+    private func stopWaiting(_ id: UInt64, _ error: any Error) {
         guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
-        waiters.remove(at: index).continuation.resume(throwing: CancellationError())
+        waiters.remove(at: index).continuation.resume(throwing: error)
     }
 }

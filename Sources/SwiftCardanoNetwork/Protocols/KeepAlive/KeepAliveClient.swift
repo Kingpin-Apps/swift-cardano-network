@@ -25,14 +25,18 @@ struct KeepAliveClient: Sendable {
     /// Send one `MsgKeepAlive` and wait for the matching response.
     ///
     /// The time limit covers sending the probe as well: a peer that stopped
-    /// reading holds up the write.
+    /// reading holds up the write. Time in which this side does not read does
+    /// not count.
     ///
+    /// - Parameter waitsForOwedReply: Wait for a response that an earlier probe
+    ///   gave up on, instead of throwing `ProtocolError.replyPending`. The peer
+    ///   has `timeoutSeconds` for that response as well.
     /// - Returns: The round-trip time.
     /// - Throws: `KeepAliveError.timeout` if no response arrives within
     ///   `timeoutSeconds`, `ProtocolError.replyPending` for a probe after that
     ///   while the response is still missing, or `KeepAliveError.cookieMismatch`
     ///   on a wrong echo, which also closes the connection.
-    func probe(timeoutSeconds: Double) async throws -> Duration {
+    func probe(timeoutSeconds: Double, waitsForOwedReply: Bool = false) async throws -> Duration {
         let cookie = nextCookie.withLock { next in
             defer { next &+= 1 }
             return next
@@ -41,7 +45,11 @@ struct KeepAliveClient: Sendable {
             cookie: cookie,
             elapsedNanoseconds: Int64(clamping: nanoseconds(fromSeconds: timeoutSeconds)))
 
-        let rtt = try await session.exchange(timeout: (timeoutSeconds, timeout)) { driver, _ in
+        let rtt = try await session.exchange(
+            timeout: (timeoutSeconds, timeout),
+            turnTimeout: waitsForOwedReply ? (timeoutSeconds, timeout) : nil,
+            waitsForOwedReply: waitsForOwedReply
+        ) { driver, _ in
             let clock = ContinuousClock()
             let start = clock.now
             try await driver.send(.keepAlive(cookie: cookie)) { state in

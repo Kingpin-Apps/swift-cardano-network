@@ -159,7 +159,166 @@ private let batchDone: [UInt8] = [0x81, 0x05]
     }
 }
 
+// MARK: - Back-pressure
+
+@Suite("Reading pauses while a download is not taken") struct BackPressureTests {
+
+    private let sdu = MuxSDU(
+        timestamp: 0, protocolID: ID.blockFetch | 0x8000, payload: ByteBuffer(repeating: 1, count: 936))
+
+    @Test("data that was asked for pauses reading, and other data counts as a flood")
+    func gate() async {
+        let gate = ReadGate()
+        let queue = InboundQueue(maxBytes: 10_000, gate: gate)
+        var reader = queue.stream.makeAsyncIterator()
+        queue.setExpecting(true)
+        for _ in 0..<4 { #expect(queue.push(sdu)) }
+        #expect(!gate.isClosed)
+        #expect(queue.push(sdu))
+        #expect(gate.isClosed)
+        // What was on its way is accepted, also above the limit.
+        for _ in 0..<10 { #expect(queue.push(sdu)) }
+        for _ in 0..<12 { _ = await reader.next() }
+        #expect(gate.isClosed)
+        _ = await reader.next()
+        #expect(!gate.isClosed)
+        #expect(gate.resumedAt != nil)
+
+        for _ in 0..<10 { #expect(queue.push(sdu)) }
+        #expect(gate.isClosed)
+        queue.setExpecting(false)
+        #expect(!gate.isClosed)
+        #expect(!queue.push(sdu))
+    }
+
+    /// Run `body` while the reader of a download of 400 blocks of 100 kB waits for
+    /// `start`. The task returns the number of bytes received.
+    private func withLateReader(
+        maxPause: Double = 60,
+        _ body: (NodeToNodeConnection, ManualPeer, _ start: OneShot<Void>, Task<Int, any Error>) async throws -> Void
+    ) async throws {
+        let block = try blockMessage(bytes: 100_000)
+        try await ManualPeer.withPeer({
+            $0.protocol.inboundQueueLimits.blockFetchBytes = 1_000_000
+            $0.protocol.replyTimeLimits.blockFetchSeconds = maxPause
+        }) { connection, peer in
+            peer.answer { message in
+                message.protocolID == ID.blockFetch
+                    ? [startBatch] + Array(repeating: block, count: 400) + [batchDone]
+                    : [[0x82, 0x01] + message.payload[2...]]
+            }
+            let session = connection.demux.session(
+                protocolID: ID.blockFetch, channel: connection.channel, codec: BlockFetchCodec(),
+                idle: BlockFetchState.idle, protocolName: "blockFetch", logger: Logger(label: "test"))
+            let start = OneShot<Void>()
+            let download = Task {
+                try await session.exchange { driver, _ in
+                    try await driver.send(.requestRange(from: .origin, to: point(9))) { _ in BlockFetchState.busy }
+                    try await start.value()
+                    var bytes = 0
+                    while true {
+                        let message = try await driver.receive { message, state in
+                            try (state as? BlockFetchState)?.afterReceive(message) ?? state
+                        }
+                        if case .block(let body) = message { bytes += body.readableBytes }
+                        if case .batchDone = message { return bytes }
+                    }
+                }
+            }
+            defer { start.settle(.success(())) }
+            try await eventually { connection.demux.isReadingPaused }
+            try await body(connection, peer, start, download)
+        }
+    }
+
+    @Test("a large download survives a reader that is late, and so does a probe")
+    func lateReader() async throws {
+        try await withLateReader { connection, _, start, download in
+            async let probe = failure { try await connection.keepAlive(timeoutSeconds: 0.1) }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(connection.channel.isActive)
+            #expect(connection.demux.isReadingPaused)
+            start.settle(.success(()))
+            #expect(try await download.value == 40_000_000)
+            _ = try await probe
+            #expect(!connection.demux.isReadingPaused)
+            #expect(connection.channel.isActive)
+        }
+    }
+
+    @Test("a probe does not time out while reading is paused")
+    func probeWhilePaused() async throws {
+        try await withLateReader { connection, _, start, _ in
+            let gaveUp = Locked(false)
+            let probe = Task {
+                defer { gaveUp.withLock { $0 = true } }
+                return try await connection.keepAlive(timeoutSeconds: 0.05)
+            }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(!gaveUp.withLock { $0 })
+            probe.cancel()
+            _ = try? await probe.value
+        }
+    }
+
+    @Test("a pause cannot hide the end of the connection for ever")
+    func closeWhilePaused() async throws {
+        // The peer's close comes after the data that is not read.
+        try await withLateReader(maxPause: 0.4) { connection, peer, _, _ in
+            await peer.stop()
+            try await eventually { !connection.channel.isActive }
+        }
+    }
+}
+
 // MARK: - Time limits
+
+@Suite("Time limits and delays on this side") struct TimeLimitTests {
+
+    @Test("a limit is extended for unread data, but not without end")
+    func unreadData() {
+        var limit = TimeLimit(seconds: 5)
+        let unread = InboundStatus(hasUnreadData: { true })
+        for _ in 0..<TimeLimit.maxExtensions { #expect(limit.secondsLeft(unread) == 5) }
+        #expect(limit.secondsLeft(unread) == nil)
+        var other = TimeLimit(seconds: 5)
+        #expect(other.secondsLeft(InboundStatus()) == nil)
+    }
+
+    @Test("a limit starts again after a pause in reading")
+    func pause() {
+        var limit = TimeLimit(seconds: 5)
+        for _ in 0..<10 { #expect(limit.secondsLeft(InboundStatus(isReadingPaused: { true })) == 5) }
+        let resumed = ContinuousClock.now
+        let status = InboundStatus(readingResumedAt: { resumed })
+        let left = limit.secondsLeft(status)
+        #expect(left ?? 0 > 4)
+        #expect(limit.secondsLeft(status) == nil)
+    }
+
+    @Test("a reply that arrived in time is not a timeout when its reader runs late")
+    func lateReader() async throws {
+        let (channel, demux) = try await makeChannel(Logger(label: "test"))
+        let (stream, status) = demux.registerWithStatus(protocolID: ID.blockFetch)
+        var reader = stream.makeAsyncIterator()
+        let watch = ChannelWatch(channel: channel, seconds: 10, status: status)
+        try await channel.writeInbound(MuxSDU(
+            timestamp: 0, protocolID: ID.blockFetch | 0x8000, payload: ByteBuffer(bytes: startBatch)))
+        await channel.testingEventLoop.advanceTime(by: .seconds(11))
+        #expect(!watch.hasExpired)
+        #expect(await reader.next() != nil)
+        // The reader has the segment, and has not finished with it.
+        await channel.testingEventLoop.advanceTime(by: .seconds(10))
+        #expect(!watch.hasExpired)
+        // It comes back for more, and the peer sends nothing.
+        async let next = reader.next()
+        try await eventually { !status.hasUnreadData() }
+        await channel.testingEventLoop.advanceTime(by: .seconds(10))
+        #expect(watch.hasExpired)
+        #expect(await next == nil)
+        #expect(!channel.isActive)
+    }
+}
 
 @Suite("Time limits for a silent peer") struct SilentPeerTests {
 
@@ -260,6 +419,51 @@ private let batchDone: [UInt8] = [0x81, 0x05]
             #expect(try await failure {
                 for try await _ in client.follow() as AsyncThrowingStream<ChainEvent, Error> {}
             } != nil)
+            try await peer.waitForDisconnect()
+        }
+    }
+
+    @Test("the first probe is sent right after the handshake")
+    func firstProbe() async throws {
+        try await ManualPeer.withPeer({ $0.protocol.keepAliveIntervalSeconds = 60 }) { _, peer in
+            try await peer.waitFor(1, ID.keepAlive)
+        }
+    }
+
+    @Test("a short probe of the app does not make the loop close a healthy connection")
+    func shortProbeAndLoop() async throws {
+        try await ManualPeer.withPeer({
+            $0.protocol.keepAliveIntervalSeconds = 0.1
+            $0.protocol.keepAliveTimeoutSeconds = 3
+        }) { connection, peer in
+            let respond: @Sendable (ManualPeer.Message) -> [[UInt8]] = { [[0x82, 0x01] + $0.payload[2...]] }
+            // The loop's first probe is answered, and the app's is not yet.
+            let first = try await peer.waitFor(1, ID.keepAlive)[0]
+            async let short = failure { try await connection.keepAlive(timeoutSeconds: 0.05) }
+            try await peer.send(respond(.init(protocolID: ID.keepAlive, payload: first))[0], ID.keepAlive)
+            let second = try await peer.waitFor(2, ID.keepAlive)[1]
+            #expect(try await short is KeepAliveError)
+            // The loop has to probe while the response is owed.
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(!peer.isDisconnected)
+            #expect(peer.received(ID.keepAlive).count == 2)
+            peer.answer(respond)
+            try await peer.send(respond(.init(protocolID: ID.keepAlive, payload: second))[0], ID.keepAlive)
+            try await peer.waitFor(4, ID.keepAlive)
+            #expect(!peer.isDisconnected)
+        }
+    }
+
+    @Test("a response that never comes ends the connection, also when the app's probe gave up")
+    func owedForEver() async throws {
+        try await ManualPeer.withPeer({
+            $0.protocol.keepAliveIntervalSeconds = 0.1
+            $0.protocol.keepAliveTimeoutSeconds = 0.3
+        }) { connection, peer in
+            let first = try await peer.waitFor(1, ID.keepAlive)[0]
+            async let short = failure { try await connection.keepAlive(timeoutSeconds: 0.05) }
+            try await peer.send([0x82, 0x01] + first[2...], ID.keepAlive)
+            _ = try await short
             try await peer.waitForDisconnect()
         }
     }
