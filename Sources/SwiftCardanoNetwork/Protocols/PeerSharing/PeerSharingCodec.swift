@@ -73,20 +73,7 @@ public struct PeerSharingCodec: ProtocolCodec, Sendable {
             // and indefinite-length encoding (the latter is what real
             // cardano-node relays produce — minicbor emits 9F ... FF for
             // streaming-shape collections).
-            let count = try CBORLite.readArrayHeader(from: &buffer)
-            var peers: [PeerAddress] = []
-            if count == -1 {
-                while !CBORLite.peekIsBreak(buffer) {
-                    peers.append(try readPeerAddress(from: &buffer))
-                }
-                CBORLite.skipBreakIfPresent(from: &buffer)
-            } else {
-                peers.reserveCapacity(count)
-                for _ in 0..<count {
-                    peers.append(try readPeerAddress(from: &buffer))
-                }
-            }
-            return .sharePeers(peers)
+            return .sharePeers(try CBORLite.readArray(from: &buffer, readPeerAddress))
 
         case 2:
             guard arrayLen == 1 else { throw PeerSharingError.unexpectedArrayLength(arrayLen) }

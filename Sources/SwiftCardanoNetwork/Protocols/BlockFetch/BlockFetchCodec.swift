@@ -133,14 +133,8 @@ public struct BlockFetchCodec: ProtocolCodec, Sendable {
     private func readBlockBody(from buf: inout ByteBuffer) throws -> ByteBuffer {
         if let major = CBORLite.peekMajorType(from: buf), major == CBORLite.majorTag {
             let tagNum = try CBORLite.readTag(from: &buf)
-            if tagNum == 24 {
-                return try CBORLite.readByteStringBuffer(from: &buf)
-            }
-            // Unknown tag: skip it and treat remaining bytes as the body.
-            try CBORLite.skipValue(in: &buf)
-            let rest = buf
-            buf.moveReaderIndex(forwardBy: buf.readableBytes)
-            return rest
+            guard tagNum == 24 else { throw CBORError.unexpectedTag(tagNum) }
+            return try CBORLite.readByteStringBuffer(from: &buf)
         }
         // Plain byte string (Byron / no tag).
         return try CBORLite.readByteStringBuffer(from: &buf)

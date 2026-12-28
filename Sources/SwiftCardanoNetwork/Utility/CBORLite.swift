@@ -8,7 +8,31 @@ import NIOCore
 ///
 /// All functions are `internal` — they are shared across codec implementations
 /// within `CardanoNetwork` but are not part of the public API.
+///
+/// ## Reading bytes from a peer
+///
+/// The other side of a connection chooses every byte, so no reader may trap:
+///
+/// - `CBORError.truncated` means "the value is well formed so far, but its end has
+///   not arrived". The protocol driver answers it by waiting for the next segment.
+///   Every other error means that more bytes cannot help.
+/// - A length or count is wire data. It is never used to reserve memory, and one
+///   that no buffer can hold throws `CBORError.lengthOutOfRange`.
+/// - Lists and maps are written with a definite or an indefinite length. Read them
+///   with `readArray`, `forEachArrayItem` or `forEachMapEntry`, which take both.
+///   Only a fixed-size record is read with `readArrayHeader`.
 enum CBORLite {
+
+    /// The deepest nesting `skipValue` follows by default.
+    ///
+    /// The ledger has no depth limit for Plutus data, metadata and native scripts,
+    /// so only the transaction size bounds their nesting: at one byte for each
+    /// level, a 16 KiB transaction holds about 16,000. The limit is well above that,
+    /// so that a block from an honest node is never refused.
+    static let maxNestingDepth = 65_536
+
+    /// The deepest nesting accepted in a block header, which has a fixed shape.
+    static let maxHeaderNestingDepth = 64
 
     // MARK: - CBOR major types
 
@@ -21,10 +45,20 @@ enum CBORLite {
     static let majorTag: UInt8 = 6
     static let majorSimple: UInt8 = 7
 
+    /// Ends an indefinite-length string, array or map.
+    private static let breakByte: UInt8 = 0xFF
+
     // MARK: - Write helpers
 
     static func writeUInt(_ v: UInt64, into buf: inout ByteBuffer) {
         writeHead(major: majorUInt, info: v, into: &buf)
+    }
+
+    /// Write a signed integer in the form `readInt64` reads.
+    static func writeInt64(_ v: Int64, into buf: inout ByteBuffer) {
+        // `~v` is `-1 - v`, the argument CBOR stores for a negative integer.
+        writeHead(
+            major: v < 0 ? majorNInt : majorUInt, info: UInt64(v < 0 ? ~v : v), into: &buf)
     }
 
     static func writeNInt(_ v: UInt64, into buf: inout ByteBuffer) {
@@ -82,14 +116,17 @@ enum CBORLite {
 
     /// Return `true` if the next byte is the CBOR break code (0xFF) without consuming it.
     static func peekIsBreak(_ buf: ByteBuffer) -> Bool {
-        buf.getInteger(at: buf.readerIndex, as: UInt8.self) == 0xFF
+        buf.getInteger(at: buf.readerIndex, as: UInt8.self) == breakByte
     }
 
-    /// Consume the CBOR break byte (0xFF) if it is the next byte in the buffer.
-    static func skipBreakIfPresent(from buf: inout ByteBuffer) {
-        if buf.getInteger(at: buf.readerIndex, as: UInt8.self) == 0xFF {
-            buf.moveReaderIndex(forwardBy: 1)
-        }
+    /// Finish reading a fixed-size array whose header gave `count`.
+    ///
+    /// An indefinite-length array (`count == -1`) ends with a break byte, which must
+    /// be there. A definite-length array has nothing left to read.
+    static func readArrayEnd(count: Int, from buf: inout ByteBuffer) throws {
+        guard count == -1 else { return }
+        let b = try readByte(from: &buf)
+        guard b == breakByte else { throw CBORError.typeMismatch(expected: "break", got: b) }
     }
 
     /// Consume the CBOR null simple value (0xF6).
@@ -107,77 +144,155 @@ enum CBORLite {
         return try readAdditionalInfo(initial & 0x1F, from: &buf)
     }
 
-    /// Read and return a byte string (major type 2) as `[UInt8]`.
-    static func readByteString(from buf: inout ByteBuffer) throws -> [UInt8] {
-        let initial = try readByte(from: &buf)
-        guard (initial >> 5) == majorByteString else {
-            throw CBORError.typeMismatch(expected: "bytes", got: initial)
+    /// Read an unsigned integer that has to fit in `T`.
+    ///
+    /// - Throws: `CBORError.integerOutOfRange` if the value is too large for `T`.
+    static func readUInt<T: FixedWidthInteger & UnsignedInteger>(
+        as type: T.Type, from buf: inout ByteBuffer
+    ) throws -> T {
+        let value = try readUInt(from: &buf)
+        guard let narrow = T(exactly: value) else {
+            throw CBORError.integerOutOfRange(value: value, bits: T.bitWidth)
         }
-        let length = Int(try readAdditionalInfo(initial & 0x1F, from: &buf))
-        guard let bytes = buf.readBytes(length: length) else { throw CBORError.truncated }
-        return bytes
+        return narrow
+    }
+
+    /// Read and return a byte string (major type 2) as `[UInt8]`.
+    /// Supports both definite-length and indefinite-length (chunked) encoding.
+    static func readByteString(from buf: inout ByteBuffer) throws -> [UInt8] {
+        Array(try readByteStringBuffer(from: &buf).readableBytesView)
     }
 
     /// Read and return a byte string (major type 2) as a `ByteBuffer` slice.
     /// Supports both definite-length and indefinite-length (chunked) encoding.
     static func readByteStringBuffer(from buf: inout ByteBuffer) throws -> ByteBuffer {
-        let initial = try readByte(from: &buf)
-        guard (initial >> 5) == majorByteString else {
-            throw CBORError.typeMismatch(expected: "bytes", got: initial)
-        }
-        let info = initial & 0x1F
-        if info == 31 {
-            // Indefinite-length: collect definite chunks until break (0xFF).
-            var result = ByteBuffer()
-            while true {
-                guard let next = buf.readInteger(as: UInt8.self) else { throw CBORError.truncated }
-                if next == 0xFF { break }
-                guard (next >> 5) == majorByteString else {
-                    throw CBORError.typeMismatch(expected: "bytes chunk", got: next)
-                }
-                let chunkLen = Int(try readAdditionalInfo(next & 0x1F, from: &buf))
-                guard var chunk = buf.readSlice(length: chunkLen) else { throw CBORError.truncated }
-                result.writeBuffer(&chunk)
-            }
-            return result
-        }
-        let length = Int(try readAdditionalInfo(info, from: &buf))
-        guard let slice = buf.readSlice(length: length) else { throw CBORError.truncated }
-        return slice
+        try readString(major: majorByteString, expected: "bytes", from: &buf)
     }
 
     /// Read and return a text string (major type 3).
+    /// Supports both definite-length and indefinite-length (chunked) encoding.
     static func readText(from buf: inout ByteBuffer) throws -> String {
-        let initial = try readByte(from: &buf)
-        guard (initial >> 5) == majorTextString else {
-            throw CBORError.typeMismatch(expected: "text", got: initial)
+        let bytes = try readString(major: majorTextString, expected: "text", from: &buf)
+        guard let text = String(bytes: bytes.readableBytesView, encoding: .utf8) else {
+            throw CBORError.invalidUTF8
         }
-        let length = Int(try readAdditionalInfo(initial & 0x1F, from: &buf))
-        guard let bytes = buf.readBytes(length: length) else { throw CBORError.truncated }
-        return String(bytes: bytes, encoding: .utf8) ?? ""
+        return text
     }
 
-    /// Read an array header (major type 4); returns the element count, or -1 for indefinite-length.
+    private static func readString(
+        major: UInt8, expected: String, from buf: inout ByteBuffer
+    ) throws -> ByteBuffer {
+        let initial = try readByte(from: &buf)
+        guard (initial >> 5) == major else {
+            throw CBORError.typeMismatch(expected: expected, got: initial)
+        }
+        let info = initial & 0x1F
+        guard info == 31 else { return try readStringContent(info, from: &buf) }
+
+        // Indefinite-length: collect definite chunks until the break byte.
+        var result = ByteBuffer()
+        while true {
+            let next = try readByte(from: &buf)
+            if next == breakByte { return result }
+            guard (next >> 5) == major else {
+                throw CBORError.typeMismatch(expected: "\(expected) chunk", got: next)
+            }
+            var chunk = try readStringContent(next & 0x1F, from: &buf)
+            result.writeBuffer(&chunk)
+        }
+    }
+
+    /// Read the length given by `info`, then that many bytes.
+    private static func readStringContent(
+        _ info: UInt8, from buf: inout ByteBuffer
+    ) throws -> ByteBuffer {
+        let length = try readLength(info, from: &buf)
+        guard buf.readableBytes >= length, let slice = buf.readSlice(length: length) else {
+            throw CBORError.truncated
+        }
+        return slice
+    }
+
+    /// Read an array header (major type 4); returns the element count, or -1 for
+    /// indefinite-length.
+    ///
+    /// Use this for a record with a known number of elements, and compare the result
+    /// with that number. A caller that accepts -1 reads the end of the record with
+    /// `readArrayEnd`. The count is what the peer claims, so do not loop over it or
+    /// reserve memory for it: use `readArray` or `forEachArrayItem` for a list.
     static func readArrayHeader(from buf: inout ByteBuffer) throws -> Int {
-        let initial = try readByte(from: &buf)
-        guard (initial >> 5) == majorArray else {
-            throw CBORError.typeMismatch(expected: "array", got: initial)
-        }
-        let info = initial & 0x1F
-        if info == 31 { return -1 }  // indefinite-length
-        return Int(try readAdditionalInfo(info, from: &buf))
+        try readContainerHeader(major: majorArray, expected: "array", from: &buf)
     }
 
-    /// Read a map header (major type 5); returns the pair count, or -1 for indefinite-length.
+    /// Read a map header (major type 5); returns the pair count, or -1 for
+    /// indefinite-length. Use `forEachMapEntry` to read a map with its entries.
     static func readMapHeader(from buf: inout ByteBuffer) throws -> Int {
+        try readContainerHeader(major: majorMap, expected: "map", from: &buf)
+    }
+
+    private static func readContainerHeader(
+        major: UInt8, expected: String, from buf: inout ByteBuffer
+    ) throws -> Int {
         let initial = try readByte(from: &buf)
-        guard (initial >> 5) == majorMap else {
-            throw CBORError.typeMismatch(expected: "map", got: initial)
+        guard (initial >> 5) == major else {
+            throw CBORError.typeMismatch(expected: expected, got: initial)
         }
         let info = initial & 0x1F
         if info == 31 { return -1 }  // indefinite-length
-        return Int(try readAdditionalInfo(info, from: &buf))
+        return try readLength(info, from: &buf)
     }
+
+    // MARK: - Lists and maps of either length
+
+    /// Read an array of definite or indefinite length, and call `readItem` once for
+    /// each element. `readItem` has to consume exactly one element.
+    static func forEachArrayItem(
+        in buf: inout ByteBuffer, _ readItem: (inout ByteBuffer) throws -> Void
+    ) throws {
+        let count = try readArrayHeader(from: &buf)
+        try repeatForEach(count: count, in: &buf, readItem)
+    }
+
+    /// Read an array of definite or indefinite length into a Swift array.
+    static func readArray<Element>(
+        from buf: inout ByteBuffer, _ readItem: (inout ByteBuffer) throws -> Element
+    ) throws -> [Element] {
+        var items: [Element] = []
+        try forEachArrayItem(in: &buf) { items.append(try readItem(&$0)) }
+        return items
+    }
+
+    /// Read a map of definite or indefinite length, and call `readEntry` once for
+    /// each entry. `readEntry` has to consume exactly one key and one value.
+    static func forEachMapEntry(
+        in buf: inout ByteBuffer, _ readEntry: (inout ByteBuffer) throws -> Void
+    ) throws {
+        let count = try readMapHeader(from: &buf)
+        try repeatForEach(count: count, in: &buf, readEntry)
+    }
+
+    /// Call `body` `count` times, or up to the break byte if `count` is -1.
+    ///
+    /// Each call consumes at least one byte or throws, so a count that is larger than
+    /// the buffer ends with `CBORError.truncated` when the bytes run out.
+    private static func repeatForEach(
+        count: Int, in buf: inout ByteBuffer, _ body: (inout ByteBuffer) throws -> Void
+    ) throws {
+        guard count == -1 else {
+            for _ in 0..<count { try body(&buf) }
+            return
+        }
+        while true {
+            guard buf.readableBytes > 0 else { throw CBORError.truncated }
+            if peekIsBreak(buf) {
+                buf.moveReaderIndex(forwardBy: 1)
+                return
+            }
+            try body(&buf)
+        }
+    }
+
+    // MARK: - Tags, signed integers and booleans
 
     /// Read a CBOR tag (major type 6); returns the tag number.
     static func readTag(from buf: inout ByteBuffer) throws -> UInt64 {
@@ -193,11 +308,13 @@ enum CBORLite {
         let initial = try readByte(from: &buf)
         let major = initial >> 5
         let n = try readAdditionalInfo(initial & 0x1F, from: &buf)
-        switch major {
-        case majorUInt: return Int64(bitPattern: n)
-        case majorNInt: return -1 - Int64(bitPattern: n)
-        default: throw CBORError.typeMismatch(expected: "integer", got: initial)
+        guard major == majorUInt || major == majorNInt else {
+            throw CBORError.typeMismatch(expected: "integer", got: initial)
         }
+        guard let magnitude = Int64(exactly: n) else {
+            throw CBORError.integerOutOfRange(value: n, bits: Int64.bitWidth)
+        }
+        return major == majorUInt ? magnitude : -1 - magnitude
     }
 
     /// Read a boolean simple value (0xF4 = false, 0xF5 = true).
@@ -220,9 +337,11 @@ enum CBORLite {
     ///
     /// Used by `RawResult.decodeUTxOs()` to extract individual map keys and
     /// values before passing them to SwiftCardanoCore's `fromCBOR(data:)`.
-    static func readValueBuffer(from buf: inout ByteBuffer) throws -> ByteBuffer {
+    static func readValueBuffer(
+        from buf: inout ByteBuffer, maxDepth: Int = maxNestingDepth
+    ) throws -> ByteBuffer {
         var probe = buf
-        try skipValue(in: &probe)
+        try skipValue(in: &probe, maxDepth: maxDepth)
         let length = probe.readerIndex - buf.readerIndex
         guard let slice = buf.readSlice(length: length) else {
             throw CBORError.truncated
@@ -232,101 +351,97 @@ enum CBORLite {
 
     // MARK: - Skip a complete CBOR value
 
+    /// An array, map or tag that `skipValue` has entered and not finished.
+    private struct OpenContainer {
+        /// Items still to read, or `nil` if a break byte ends the container.
+        var remaining: UInt64?
+        var isMap = false
+        /// In an indefinite-length map: a key was read, and its value was not.
+        var awaitsValue = false
+    }
+
     /// Advance `buf.readerIndex` past exactly one CBOR value (any type, including
-    /// arrays/maps recursively). Supports indefinite-length encoding (info == 31).
-    static func skipValue(in buf: inout ByteBuffer) throws {
-        let initial = try readByte(from: &buf)
-        let major = initial >> 5
-        let info = initial & 0x1F
+    /// nested arrays, maps and tags). Supports indefinite-length encoding.
+    ///
+    /// The open containers are kept in a list and not on the call stack, so nested
+    /// input cannot overflow the stack.
+    ///
+    /// - Throws: `CBORError.nestingTooDeep` if arrays, maps and tags nest deeper
+    ///   than `maxDepth`.
+    static func skipValue(in buf: inout ByteBuffer, maxDepth: Int = maxNestingDepth) throws {
+        var open: [OpenContainer] = []
 
-        // Indefinite-length encoding (info == 31) — handle per major type.
-        if info == 31 {
-            switch major {
-            case majorByteString, majorTextString:
-                // Chunked: read definite-length chunks until break (0xFF).
-                while true {
-                    guard let next = buf.readInteger(as: UInt8.self) else {
-                        throw CBORError.truncated
-                    }
-                    if next == 0xFF { return }
-                    let chunkLen = Int(try readAdditionalInfo(next & 0x1F, from: &buf))
-                    guard buf.readableBytes >= chunkLen else { throw CBORError.truncated }
-                    buf.moveReaderIndex(forwardBy: chunkLen)
-                }
-            case majorArray:
-                while true {
-                    guard let peek = buf.getInteger(at: buf.readerIndex, as: UInt8.self) else {
-                        throw CBORError.truncated
-                    }
-                    if peek == 0xFF {
-                        buf.moveReaderIndex(forwardBy: 1)
-                        return
-                    }
-                    try skipValue(in: &buf)
-                }
-            case majorMap:
-                while true {
-                    guard let peek = buf.getInteger(at: buf.readerIndex, as: UInt8.self) else {
-                        throw CBORError.truncated
-                    }
-                    if peek == 0xFF {
-                        buf.moveReaderIndex(forwardBy: 1)
-                        return
-                    }
-                    try skipValue(in: &buf)  // key
-                    try skipValue(in: &buf)  // value
-                }
-            case majorSimple:
-                // 0xFF is the break code — treated as consumed by the initial readByte.
-                return
-            default:
-                throw CBORError.unsupportedMajorType(major)
-            }
-            return
+        func enter(_ container: OpenContainer) throws {
+            guard open.count < maxDepth else { throw CBORError.nestingTooDeep(limit: maxDepth) }
+            open.append(container)
         }
 
-        // CBOR tags (major type 6) encode the tag number in the additional info field.
-        // Tag numbers 0–23 use the info byte directly (no extra bytes), 24–27 follow
-        // the same extra-byte pattern as integers, and 28–30 are also direct values
-        // (no extra bytes) — readAdditionalInfo would throw for 28–30, so we handle
-        // tags before calling it.
-        if major == majorTag {
-            if info >= 24 && info <= 27 {
-                _ = try readAdditionalInfo(info, from: &buf)  // consume extra tag-number bytes
+        while true {
+            let initial = try readByte(from: &buf)
+            let major = initial >> 5
+            let info = initial & 0x1F
+
+            if initial == breakByte {
+                guard let innermost = open.last, innermost.remaining == nil,
+                    !innermost.awaitsValue
+                else {
+                    throw CBORError.typeMismatch(expected: "value", got: initial)
+                }
+                open.removeLast()
+            } else {
+                switch major {
+                case majorByteString, majorTextString:
+                    if info == 31 {
+                        while true {
+                            let next = try readByte(from: &buf)
+                            if next == breakByte { break }
+                            guard (next >> 5) == major else {
+                                throw CBORError.typeMismatch(expected: "string chunk", got: next)
+                            }
+                            _ = try readStringContent(next & 0x1F, from: &buf)
+                        }
+                    } else {
+                        _ = try readStringContent(info, from: &buf)
+                    }
+
+                case majorArray, majorMap:
+                    let isMap = major == majorMap
+                    if info == 31 {
+                        try enter(OpenContainer(remaining: nil, isMap: isMap))
+                        continue
+                    }
+                    let count = UInt64(try readLength(info, from: &buf))
+                    if count > 0 {
+                        // `count` is at most `Int.max`, so doubling it fits.
+                        try enter(OpenContainer(remaining: isMap ? count * 2 : count, isMap: isMap))
+                        continue
+                    }
+
+                case majorTag:
+                    _ = try readAdditionalInfo(info, from: &buf)
+                    try enter(OpenContainer(remaining: 1))
+                    continue
+
+                default:
+                    // Integers, simple values and floats end with their argument. It
+                    // is a value and not a length, so any 64-bit number is right.
+                    _ = try readAdditionalInfo(info, from: &buf)
+                }
             }
-            // info 0–23 and 28–30: tag number IS the info value, no extra bytes to read
-            try skipValue(in: &buf)  // skip the tagged value
-            return
-        }
 
-        let count = Int(try readAdditionalInfo(info, from: &buf))
-
-        switch major {
-        case majorUInt, majorNInt:
-            break  // already consumed by readAdditionalInfo
-
-        case majorByteString, majorTextString:
-            guard buf.readableBytes >= count else { throw CBORError.truncated }
-            buf.moveReaderIndex(forwardBy: count)
-
-        case majorArray:
-            for _ in 0..<count { try skipValue(in: &buf) }
-
-        case majorMap:
-            for _ in 0..<count {
-                try skipValue(in: &buf)  // key
-                try skipValue(in: &buf)  // value
+            // One value is complete. It can be the last one of the containers around it.
+            while let innermost = open.last {
+                guard let remaining = innermost.remaining else {
+                    if innermost.isMap { open[open.count - 1].awaitsValue.toggle() }
+                    break
+                }
+                if remaining > 1 {
+                    open[open.count - 1].remaining = remaining - 1
+                    break
+                }
+                open.removeLast()
             }
-
-        case majorSimple:
-            // Floats: extra bytes are the float payload (readAdditionalInfo above already
-            // consumed the length header for info 24–27; for floats 25/26/27 those ARE
-            // the float bytes, so we don't need to skip anything more).
-            // info 0–24: simple values, no extra data beyond what readAdditionalInfo read.
-            break
-
-        default:
-            throw CBORError.unsupportedMajorType(major)
+            if open.isEmpty { return }
         }
     }
 
@@ -335,6 +450,16 @@ enum CBORLite {
     private static func readByte(from buf: inout ByteBuffer) throws -> UInt8 {
         guard let b = buf.readInteger(as: UInt8.self) else { throw CBORError.truncated }
         return b
+    }
+
+    /// Read the length or count given by `info`.
+    ///
+    /// A length can be larger than the bytes received so far, because a message is
+    /// split over segments. One that does not fit in `Int` can never be satisfied.
+    private static func readLength(_ info: UInt8, from buf: inout ByteBuffer) throws -> Int {
+        let value = try readAdditionalInfo(info, from: &buf)
+        guard let length = Int(exactly: value) else { throw CBORError.lengthOutOfRange(value) }
+        return length
     }
 
     private static func readAdditionalInfo(_ info: UInt8, from buf: inout ByteBuffer) throws
@@ -387,9 +512,23 @@ enum CBORLite {
 
 // MARK: - Errors
 
-enum CBORError: Error, Sendable {
+enum CBORError: Error, Sendable, Equatable {
+    /// The buffer ends before the value does. The protocol driver waits for more
+    /// bytes on this error, so throw it only when more bytes can help.
     case truncated
     case typeMismatch(expected: String, got: UInt8)
-    case unsupportedMajorType(UInt8)
     case unsupportedAdditionalInfo(UInt8)
+    /// A string length or an item count that no buffer can hold.
+    case lengthOutOfRange(UInt64)
+    /// An integer that does not fit in the field it was read for.
+    case integerOutOfRange(value: UInt64, bits: Int)
+    /// Arrays, maps and tags nest deeper than the reader follows.
+    case nestingTooDeep(limit: Int)
+    /// A text string that is not UTF-8.
+    case invalidUTF8
+    /// A complete byte string holds a value whose end is missing. More bytes from the
+    /// peer cannot complete it, unlike `truncated`.
+    case incompleteEmbeddedValue
+    /// A tag other than the one the format has at this place.
+    case unexpectedTag(UInt64)
 }

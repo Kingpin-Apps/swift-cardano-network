@@ -103,8 +103,8 @@ public struct LocalTxMonitorCodec: ProtocolCodec, Sendable {
             for m in measures {
                 CBORLite.writeText(m.key, into: &buf)
                 CBORLite.writeArrayHeader(count: 2, into: &buf)
-                CBORLite.writeUInt(UInt64(bitPattern: m.current), into: &buf)
-                CBORLite.writeUInt(UInt64(bitPattern: m.capacity), into: &buf)
+                CBORLite.writeInt64(m.current, into: &buf)
+                CBORLite.writeInt64(m.capacity, into: &buf)
             }
         }
 
@@ -203,10 +203,9 @@ public struct LocalTxMonitorCodec: ProtocolCodec, Sendable {
         case 12:
             // [12, totalTxs, {* text => [integer, integer]}]
             guard arrayLen == 3 else { throw LocalTxMonitorError.unexpectedArrayLength(arrayLen) }
-            let totalTxs = UInt32(try CBORLite.readUInt(from: &buf))
-            let mapLen   = try CBORLite.readMapHeader(from: &buf)
+            let totalTxs = try CBORLite.readUInt(as: UInt32.self, from: &buf)
             var measures: [(key: String, current: Int64, capacity: Int64)] = []
-            for _ in 0..<mapLen {
+            try CBORLite.forEachMapEntry(in: &buf) { buf in
                 let key     = try CBORLite.readText(from: &buf)
                 let pairLen = try CBORLite.readArrayHeader(from: &buf)
                 guard pairLen == 2 else { throw LocalTxMonitorError.unexpectedArrayLength(pairLen) }

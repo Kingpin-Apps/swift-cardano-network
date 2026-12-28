@@ -112,14 +112,14 @@ public struct LocalTxSubmissionCodec: ProtocolCodec, Sendable {
             guard innerLen == 2 else {
                 throw LocalTxSubmissionError.unexpectedArrayLength(innerLen)
             }
-            let era = UInt16(try CBORLite.readUInt(from: &buf))
+            let era = try CBORLite.readUInt(as: UInt16.self, from: &buf)
             let bytes = try CBORLite.readValueBuffer(from: &buf)
             return (era, bytes)
         }
 
         guard len == 2 else { throw LocalTxSubmissionError.unexpectedArrayLength(len) }
 
-        let era = UInt16(try CBORLite.readUInt(from: &buf))
+        let era = try CBORLite.readUInt(as: UInt16.self, from: &buf)
         // Skip optional CBOR tag 24 wrapping ("encoded CBOR data item").
         if CBORLite.peekMajorType(from: buf) == CBORLite.majorTag {
             _ = try CBORLite.readTag(from: &buf)

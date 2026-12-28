@@ -67,13 +67,8 @@ extension BlockFetchClient {
         let rawCBOR: ByteBuffer
         if let major = CBORLite.peekMajorType(from: buf), major == CBORLite.majorTag {
             let tagNum = try CBORLite.readTag(from: &buf)
-            if tagNum == 24 {
-                rawCBOR = try CBORLite.readByteStringBuffer(from: &buf)
-            } else {
-                // Unknown tag — skip and take remaining bytes.
-                try CBORLite.skipValue(in: &buf)
-                rawCBOR = buf
-            }
+            guard tagNum == 24 else { throw CBORError.unexpectedTag(tagNum) }
+            rawCBOR = try CBORLite.readByteStringBuffer(from: &buf)
         } else {
             // Plain byte string (Byron / fallback).
             rawCBOR = buf
