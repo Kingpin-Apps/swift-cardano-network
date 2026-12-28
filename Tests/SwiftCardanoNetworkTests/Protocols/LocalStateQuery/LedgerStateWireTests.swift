@@ -152,23 +152,29 @@ struct EpochStateWireTests {
     private static let delegations = "a1" + credential("11") + pool
     private static let pools = "a1" + pool + poolParams("99")
 
-    @Test("A stake snapshot that cannot be read makes the query throw", arguments: [
-        // A second pool with a relay of an unknown kind.
-        join(
-            "83", stake, delegations, "a2", pool, poolParams("99"), hash28("98"),
-            poolParams("98", relays: "81 82 03 61 61")),
-        // A stake that is a list.
-        join(
-            "83 a2", credential("11"), "05", credential("12"), "82 05", pool, delegations, pools),
-        // The pools are missing.
-        join("82", stake, delegations),
-        "83 01 02 03",
-        "80",
-    ])
-    func badSnapshot(go: String) async throws {
-        await #expect(throws: (any Error).self) {
-            try await ask(byteString(Self.epochState(go: go))) {
-                try await $0.queryCurrentEpochState()
+    // The inputs are in the body: Swift 6.3 finds a circular reference when the arguments of
+    // `@Test` use members of the suite this way.
+    @Test("A stake snapshot that cannot be read makes the query throw")
+    func badSnapshot() async throws {
+        let snapshots = [
+            // A second pool with a relay of an unknown kind.
+            join(
+                "83", Self.stake, Self.delegations, "a2", Self.pool, poolParams("99"),
+                hash28("98"), poolParams("98", relays: "81 82 03 61 61")),
+            // A stake that is a list.
+            join(
+                "83 a2", credential("11"), "05", credential("12"), "82 05", Self.pool,
+                Self.delegations, Self.pools),
+            // The pools are missing.
+            join("82", Self.stake, Self.delegations),
+            "83 01 02 03",
+            "80",
+        ]
+        for go in snapshots {
+            await #expect(throws: (any Error).self, "\(go)") {
+                try await ask(byteString(Self.epochState(go: go))) {
+                    try await $0.queryCurrentEpochState()
+                }
             }
         }
     }
@@ -291,14 +297,20 @@ struct EpochStateWireTests {
         #expect(state.poolDistribution.entries.map(\.absoluteStake) == [9])
     }
 
-    @Test("A debug ledger state without any pool distribution throws", arguments: [
+    @Test("A debug ledger state without any pool distribution throws")
+    func noDistribution() {
         // The older snapshot does not have the stake of a pool.
-        join("86 0a a0 a0", epochState(empty, join("83", stake, delegations, pools), empty), "80 f6"),
-        // A slot, and then too few elements.
-        join("86 05 0a a0 a0", epochState(empty, empty, empty), "80"),
-    ])
-    func noDistribution(hex: String) {
-        #expect(throws: LedgerStateDecodingError.self) { try decode(DebugLedgerState.self, hex) }
+        let older = join("83", Self.stake, Self.delegations, Self.pools)
+        let states = [
+            join("86 0a a0 a0", Self.epochState(Self.empty, older, Self.empty), "80 f6"),
+            // A slot, and then too few elements.
+            join("86 05 0a a0 a0", Self.epochState(Self.empty, Self.empty, Self.empty), "80"),
+        ]
+        for hex in states {
+            #expect(throws: LedgerStateDecodingError.self, "\(hex)") {
+                try decode(DebugLedgerState.self, hex)
+            }
+        }
     }
 }
 
