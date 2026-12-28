@@ -215,7 +215,24 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
             try await peer.send(hexBytes("82 02 07"), ID.localTxMonitor)
             // The first call's answer was number 1.
             #expect(try await second.value.numberOfTxs == 2)
-            #expect(peer.received(ID.localTxMonitor).map { $0[1] }.prefix(6) == [1, 9, 3, 1, 9, 3])
+            #expect(try await peer.waitFor(6, ID.localTxMonitor).map { $0[1] } == [1, 9, 3, 1, 9, 3])
+        }
+    }
+
+    @Test("a cancelled snapshot does not read the rest of the mempool")
+    func cancelledSnapshot() async throws {
+        try await ManualPeer.withLocalNode { connection, peer in
+            let client = connection.txMonitor
+            peer.answer { $0.payload[1] == 1 ? [hexBytes("82 02 07")] : [] }
+            let snapshot = Task { try await client.snapshot().txs.count }
+            try await peer.waitFor(2, ID.localTxMonitor)
+            snapshot.cancel()
+            await #expect(throws: CancellationError.self) { _ = try await snapshot.value }
+            // A mempool without end.
+            peer.answer { $0.payload[1] == 5 ? [hexBytes("82 06 82 06 d8 18 41 00")] : [] }
+            try await peer.send(hexBytes("82 06 82 06 d8 18 41 00"), ID.localTxMonitor)
+            #expect(try await peer.waitFor(3, ID.localTxMonitor).map { $0[1] } == [1, 5, 3])
+            #expect(!peer.isDisconnected)
         }
     }
 }
@@ -253,12 +270,14 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
             guard case BlockFetchError.tooManyBlocks(limit: 3)? =
                 try await fetch(peer, connection, from: point(1), to: point(1_000))
             else { Issue.record("expected tooManyBlocks"); return }
+            try await fetchesAgain(connection, peer)
         }
         try await ManualPeer.withPeer({ $0.protocol.fetchLimits.maxBytes = 3_500 }) { connection, peer in
             peer.answer { _ in answer }
             guard case BlockFetchError.batchTooLarge(limit: 3_500)? =
                 try await fetch(peer, connection, from: point(1), to: point(1_000))
             else { Issue.record("expected batchTooLarge"); return }
+            try await fetchesAgain(connection, peer)
         }
         try await ManualPeer.withPeer({ $0.protocol.fetchLimits.maxBlocks = 4 }) { connection, peer in
             peer.answer { _ in answer }
@@ -267,11 +286,43 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
         }
     }
 
+    /// The connection is still in step after a call that passed a limit.
+    private func fetchesAgain(_ connection: NodeToNodeConnection, _ peer: ManualPeer) async throws {
+        let block = try blockMessage([0x07])
+        peer.answer { _ in [startBatch, block, batchDone] }
+        let blocks = try await retryWhilePending {
+            try await connection.blockFetch.fetch(from: point(5), to: point(5)) as [ByteBuffer]
+        }
+        #expect(blocks.map { Array($0.readableBytesView) } == [[0x07]])
+        #expect(!peer.isDisconnected)
+    }
+
+    @Test("a call that passed a limit throws at once, and the rest of its batch is bounded")
+    func discardingIsBounded() async throws {
+        let block = try blockMessage([UInt8](repeating: 0, count: 1_000))
+        try await ManualPeer.withPeer({
+            $0.protocol.fetchLimits.maxBlocks = 2
+            $0.protocol.fetchLimits.maxDiscardedBytes = 5_000
+        }) { connection, peer in
+            // No end of the batch: the error must not wait for it.
+            peer.answer { _ in [startBatch] + Array(repeating: block, count: 7) }
+            guard case BlockFetchError.tooManyBlocks(limit: 2)? =
+                try await fetch(peer, connection, from: point(1), to: point(1_000))
+            else { Issue.record("expected tooManyBlocks"); return }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(!peer.isDisconnected)
+            for _ in 0..<3 { try? await peer.send(block, ID.blockFetch) }
+            try await peer.waitForDisconnect()
+        }
+    }
+
     @Test("the bound of a range")
     func bound() {
         #expect(BlockFetchClient.blockCountBound(from: point(5), to: point(5)) == 1)
         #expect(BlockFetchClient.blockCountBound(from: point(9), to: point(5)) == 0)
         #expect(BlockFetchClient.blockCountBound(from: point(0), to: point(21_600)) >= 21_602)
+        // A dense Byron chain with epochs of 10 slots.
+        #expect(BlockFetchClient.blockCountBound(from: point(0), to: point(100)) >= 112)
         #expect(BlockFetchClient.blockCountBound(from: .origin, to: point(.max)) == .max)
     }
 
@@ -379,7 +430,7 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
         else { Issue.record("expected invalidBody"); return }
     }
 
-    @Test("a Byron block is compared with the point, whatever its epoch")
+    @Test("a Byron block is compared by its hash, because the epoch length is not known")
     func byronBlock() async throws {
         let content = content(.byronMain)
         guard case .byron(let block) = try EraBlock.fromBlockCBOR(data: Data(content), era: 0) else {
@@ -391,7 +442,10 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
         let answer = try message(.byronMain)
         let point = SwiftCardanoNetwork.Point.blockPoint(slot: slot, hash: hash)
         #expect(try await typedFetch([answer], from: point, to: point) == nil)
-        let wrong = SwiftCardanoNetwork.Point.blockPoint(slot: slot + 1, hash: hash)
+        // The same block in a network with other epochs.
+        let elsewhere = SwiftCardanoNetwork.Point.blockPoint(slot: slot / 10, hash: hash)
+        #expect(try await typedFetch([answer], from: elsewhere, to: elsewhere) == nil)
+        let wrong = SwiftCardanoNetwork.Point.blockPoint(slot: slot, hash: hash.reversed())
         guard case BlockFetchError.unexpectedBlock? =
             try await typedFetch([answer], from: wrong, to: wrong)
         else { Issue.record("expected unexpectedBlock"); return }

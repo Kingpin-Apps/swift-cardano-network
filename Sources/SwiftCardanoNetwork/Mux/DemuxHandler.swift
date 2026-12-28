@@ -14,9 +14,17 @@ import NIOCore
 /// a framing error, an unknown protocol number, a segment in a direction that
 /// nothing here serves, or more unread data than a protocol's queue may hold.
 /// Every stream ends when the channel closes, whatever the reason.
-public final class DemuxHandler: ChannelInboundHandler, @unchecked Sendable {
+///
+/// While `BlockFetchClient` downloads faster than it can read, the handler stops
+/// reading the socket instead. Nothing arrives for the other protocols meanwhile, and
+/// time limits for replies stand still. The client reads without waiting for
+/// the app, so this ends as soon as Swift concurrency has a thread for it. When it
+/// has none for `ReplyTimeLimits.blockFetchSeconds`, the connection is closed.
+public final class DemuxHandler: ChannelDuplexHandler, @unchecked Sendable {
     public typealias InboundIn = MuxSDU
     public typealias InboundOut = Never
+    public typealias OutboundIn = MuxSDU
+    public typealias OutboundOut = MuxSDU
 
     /// Which side of a mini-protocol this end of the connection plays.
     public enum Role: Sendable, Hashable {
@@ -44,6 +52,7 @@ public final class DemuxHandler: ChannelInboundHandler, @unchecked Sendable {
     private let logger: Logger
     private let role: Role
     private let knownProtocols: Set<UInt16>
+    private let gate: ReadGate
 
     /// Supplies the queue, message and time limits of this connection.
     let config: ProtocolConfig
@@ -63,6 +72,7 @@ public final class DemuxHandler: ChannelInboundHandler, @unchecked Sendable {
         self.logger = logger
         self.role = role
         self.config = config
+        self.gate = ReadGate(maxPauseSeconds: config.replyTimeLimits.blockFetchSeconds)
         self.knownProtocols = knownProtocols
             ?? MuxSDU.ProtocolID.nodeToNode.union(MuxSDU.ProtocolID.nodeToClient)
     }
@@ -79,6 +89,26 @@ public final class DemuxHandler: ChannelInboundHandler, @unchecked Sendable {
     /// - Parameter role: The side we play in this protocol. Defaults to the
     ///   handler's own role.
     public func register(protocolID: UInt16, as role: Role? = nil) -> AsyncStream<MuxSDU> {
+        registerQueue(protocolID: protocolID, as: role).stream
+    }
+
+    /// Like `register(protocolID:as:)`, with what a time limit needs to know.
+    func registerWithStatus(protocolID: UInt16) -> (stream: AsyncStream<MuxSDU>, status: InboundStatus) {
+        let queue = registerQueue(protocolID: protocolID, as: nil)
+        return (queue.stream, status(of: queue))
+    }
+
+    /// Whether the socket is not read until a queue has room again.
+    var isReadingPaused: Bool { gate.isClosed }
+
+    private func status(of queue: InboundQueue) -> InboundStatus {
+        InboundStatus(
+            hasUnreadData: { queue.hasUnreadData },
+            isReadingPaused: { [gate] in gate.isClosed },
+            readingResumedAt: { [gate] in gate.resumedAt })
+    }
+
+    private func registerQueue(protocolID: UInt16, as role: Role?) -> InboundQueue {
         let queue = InboundQueue(maxBytes: config.inboundQueueLimits.maxBytes(protocolID: protocolID))
         let key = Key(protocolID: protocolID, role: role ?? self.role)
         let ended = state.withLock { state -> InboundQueue? in
@@ -86,7 +116,7 @@ public final class DemuxHandler: ChannelInboundHandler, @unchecked Sendable {
             return state.queues.updateValue(queue, forKey: key)
         }
         ended?.finish()
-        return queue.stream
+        return queue
     }
 
     /// The one session of a mini-protocol on this connection, made on first use.
@@ -105,20 +135,27 @@ public final class DemuxHandler: ChannelInboundHandler, @unchecked Sendable {
         if let existing = state.withLock({ $0.sessions[key] }) as? ProtocolSession<Codec> {
             return existing
         }
-        let queue = InboundQueue(maxBytes: config.inboundQueueLimits.maxBytes(protocolID: protocolID))
+        // Only BlockFetch gets many messages for one request.
+        let pauses = protocolID == MuxSDU.ProtocolID.blockFetch
+        let queue = InboundQueue(
+            maxBytes: config.inboundQueueLimits.maxBytes(protocolID: protocolID),
+            gate: pauses ? gate : nil)
         let made = ProtocolSession(
             driver: ProtocolDriver(
                 channel: channel, codec: codec, protocolID: protocolID, initialState: idle,
                 inboundStream: queue.stream, protocolName: protocolName, logger: logger,
-                limits: .limits(protocolID: protocolID, config: config)),
+                limits: .limits(protocolID: protocolID, config: config),
+                inboundStatus: status(of: queue)),
             protocolName: protocolName,
             isIdle: { $0 as? Idle == idle || $0.agency == .nobody },
-            hasQueuedData: { !queue.isEmpty })
+            queue: queue,
+            inboundStatus: status(of: queue))
         // Another caller may have been faster: then its session counts.
         let (session, ended) = state.withLock { state -> (ProtocolSession<Codec>, InboundQueue?) in
             if let existing = state.sessions[key] as? ProtocolSession<Codec> { return (existing, queue) }
             if state.isClosed { return (made, queue) }
             state.sessions[key] = made
+            gate.attach(channel)
             return (made, state.queues.updateValue(queue, forKey: key))
         }
         ended?.finish()
@@ -139,7 +176,12 @@ public final class DemuxHandler: ChannelInboundHandler, @unchecked Sendable {
         }
     }
 
-    // MARK: - ChannelInboundHandler
+    // MARK: - Channel handler
+
+    public func read(context: ChannelHandlerContext) {
+        // The queue that closed the gate asks for a read when it has room.
+        if !gate.isClosed { context.read() }
+    }
 
     public func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let sdu = unwrapInboundIn(data)
@@ -206,6 +248,7 @@ public final class DemuxHandler: ChannelInboundHandler, @unchecked Sendable {
             state.isClosed = true
             state.sessions.removeAll()
             state.companions.removeAll()
+            gate.attach(nil)
             defer { state.queues.removeAll() }
             return Array(state.queues.values)
         }

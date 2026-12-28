@@ -26,8 +26,12 @@ import Dispatch
 /// batch is read and thrown away. Until it has ended, further calls throw
 /// `ProtocolError.replyPending`.
 ///
-/// The result is held in memory. `ProtocolConfig.fetchLimits` limits it, and a
-/// peer that sends more is disconnected.
+/// The result is held in memory. `ProtocolConfig.fetchLimits` limits it: a call for
+/// a range with more throws, and the rest of its batch is thrown away as after a
+/// cancellation. A peer that sends more than the range can hold is disconnected.
+///
+/// When blocks arrive faster than they are taken, the connection stops reading
+/// for a while, and nothing arrives for its other protocols either.
 ///
 /// - Note: BlockFetch is NtN-only. For NtC connections use ChainSync with
 ///   `mode: .nodeToClient`, which delivers full blocks directly.
@@ -59,8 +63,8 @@ public struct BlockFetchClient: Sendable {
     /// - Returns: An array of raw CBOR `ByteBuffer`s, one per block, in the
     ///   order in which the peer sent them.
     /// - Throws: `BlockFetchError.emptyBatch` if the peer sends no blocks,
-    ///   `BlockFetchError.tooManyBlocks` or `.batchTooLarge` if it sends more
-    ///   than allowed, or a `ProtocolError` on protocol violations.
+    ///   `BlockFetchError.tooManyBlocks` or `.batchTooLarge` if the range holds more
+    ///   than `FetchLimits` allows, or a `ProtocolError` on protocol violations.
     public func fetch(from startPoint: Point, to endPoint: Point) async throws -> [ByteBuffer] {
         let limits = demux.config.fetchLimits
         return try await session().exchange { [logger] driver, caller in
@@ -81,7 +85,7 @@ public struct BlockFetchClient: Sendable {
         logger: Logger
     ) async throws -> [ByteBuffer] {
         let start  = DispatchTime.now()
-        let maxBlocks = min(limits.maxBlocks, blockCountBound(from: startPoint, to: endPoint))
+        let rangeBound = blockCountBound(from: startPoint, to: endPoint)
 
         logger.debug("BlockFetch: requesting range", metadata: [
             "from": "\(startPoint)",
@@ -122,6 +126,7 @@ public struct BlockFetchClient: Sendable {
         var blocks: [ByteBuffer] = []
         var blockCount = 0
         var byteCount = 0
+        var discardedBytes = 0
 
         while true {
             let msg = try await driver.receive { msg, state in
@@ -132,17 +137,29 @@ public struct BlockFetchClient: Sendable {
             switch msg {
             case .block(let body):
                 blockCount += 1
+                guard blockCount <= rangeBound else {
+                    await driver.closeOnViolation()
+                    throw BlockFetchError.tooManyBlocks(limit: rangeBound)
+                }
+                if caller.hasLeft {
+                    // Nobody will look at the blocks of this call.
+                    blocks = []
+                    discardedBytes += body.readableBytes
+                    guard discardedBytes <= limits.maxDiscardedBytes else {
+                        logger.warning("BlockFetch: closing instead of reading the rest of an abandoned batch")
+                        await driver.closeOnViolation()
+                        throw BlockFetchError.batchTooLarge(limit: limits.maxDiscardedBytes)
+                    }
+                    continue
+                }
                 byteCount += body.readableBytes
-                guard blockCount <= maxBlocks else {
-                    await driver.closeOnViolation()
-                    throw BlockFetchError.tooManyBlocks(limit: maxBlocks)
+                if blockCount > limits.maxBlocks {
+                    caller.leave(throwing: BlockFetchError.tooManyBlocks(limit: limits.maxBlocks))
+                } else if byteCount > limits.maxBytes {
+                    caller.leave(throwing: BlockFetchError.batchTooLarge(limit: limits.maxBytes))
+                } else {
+                    blocks.append(body)
                 }
-                guard byteCount <= limits.maxBytes else {
-                    await driver.closeOnViolation()
-                    throw BlockFetchError.batchTooLarge(limit: limits.maxBytes)
-                }
-                // Nobody will look at the blocks of a cancelled call.
-                if caller.hasLeft { blocks = [] } else { blocks.append(body) }
 
             case .batchDone:
                 guard blockCount > 0 else {
@@ -175,7 +192,8 @@ public struct BlockFetchClient: Sendable {
     /// The most blocks that the range `[start, end]` can hold.
     ///
     /// A slot holds one block, and at an epoch start in the Byron era an epoch
-    /// boundary block as well.
+    /// boundary block as well. The length of a Byron epoch is ten times the
+    /// security parameter of the network, so at least 10 slots.
     static func blockCountBound(from start: Point, to end: Point) -> Int {
         if start == end { return 1 }
         func slot(_ point: Point) -> UInt64 {
@@ -184,7 +202,7 @@ public struct BlockFetchClient: Sendable {
         }
         guard slot(end) >= slot(start) else { return 0 }
         let distance = slot(end) - slot(start)
-        let byronEpochSlots: UInt64 = 21_600
+        let byronEpochSlots: UInt64 = 10
         let bound = distance.addingReportingOverflow(distance / byronEpochSlots + 3)
         return bound.overflow ? .max : Int(clamping: bound.partialValue)
     }

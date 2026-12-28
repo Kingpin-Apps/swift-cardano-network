@@ -167,7 +167,7 @@ let config = CardanoNetworkConfiguration.loadFromEnvironment()
 var config = CardanoNetworkConfiguration.mainnet
 config.protocol.ntnVersions             = [15, 14]  // NtN Handshake versions (highest preferred; the default)
 config.protocol.ntcVersions             = [16, 15]  // NtC Handshake versions
-config.protocol.keepAliveIntervalSeconds = 60.0      // 0 turns the background KeepAlive loop off
+config.protocol.keepAliveIntervalSeconds = 60.0      // the first probe is sent at once; 0 turns the loop off
 config.protocol.keepAliveTimeoutSeconds  = 10.0
 config.protocol.initiatorOnly            = true      // advertise InitiatorOnly (default)
 ```
@@ -256,7 +256,7 @@ for block in blocks {
 }
 ```
 
-The `blockFetch.fetch(from:to:)` overload without `SwiftCardanoCore` returns `[ByteBuffer]` (raw CBOR), one buffer per block. These buffers are the peer's unverified answer; the `[EraBlock]` form checks the two points, the links between the blocks and the body hashes of Shelley+ blocks. Throws `BlockFetchError.emptyBatch` if the node has no blocks in the requested range. `config.protocol.fetchLimits` limits the blocks and bytes of one call.
+The `blockFetch.fetch(from:to:)` overload without `SwiftCardanoCore` returns `[ByteBuffer]` (raw CBOR), one buffer per block. These buffers are the peer's unverified answer; the `[EraBlock]` form checks the two points, the links between the blocks and the bodies against their headers. Throws `BlockFetchError.emptyBatch` if the node has no blocks in the requested range. `config.protocol.fetchLimits` limits the blocks and bytes of one call; a call for more throws, and the connection stays open.
 
 ### LocalTxSubmission (NtC only)
 

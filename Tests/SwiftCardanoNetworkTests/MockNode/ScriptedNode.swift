@@ -100,6 +100,8 @@ final class ScriptedNode: Sendable {
         config.connection.host = "127.0.0.1"
         config.connection.port = server.localAddress?.port ?? 0
         config.connection.socketPath = socketPath
+        // A script answers every message the same way, a KeepAlive probe as well.
+        config.protocol.keepAliveIntervalSeconds = 0
         return config
     }
 

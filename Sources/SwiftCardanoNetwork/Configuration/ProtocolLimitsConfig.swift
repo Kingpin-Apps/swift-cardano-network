@@ -42,7 +42,8 @@ public struct ReplyTimeLimits: Codable, Sendable, Equatable {
     /// The next event after `AwaitReply`. The network can go without a block for
     /// some minutes, so this only detects a peer that is stuck.
     public var chainSyncTipSeconds: Double = 911
-    /// Each BlockFetch message of a requested range.
+    /// Each BlockFetch message of a requested range. Also how long the connection
+    /// may stop reading because received blocks are not taken.
     public var blockFetchSeconds: Double = 60
     /// The answer to a peer-sharing request.
     public var peerSharingSeconds: Double = 60
@@ -69,7 +70,9 @@ public struct ReplyTimeLimits: Codable, Sendable, Equatable {
 
 /// How much unread data is held for one node-to-node protocol, in bytes.
 ///
-/// A peer that sends more than the reader takes is disconnected.
+/// A peer that sends more than the reader takes is disconnected. For blocks that
+/// `BlockFetchClient` asked for, the connection stops reading at half of the
+/// limit instead, until they are taken.
 /// Node-to-client protocols have no limit.
 public struct InboundQueueLimits: Codable, Sendable, Equatable {
     /// Every protocol except BlockFetch.
@@ -103,10 +106,14 @@ public struct InboundQueueLimits: Codable, Sendable, Equatable {
 /// How much one `BlockFetchClient.fetch` call may collect.
 ///
 /// The result is held in memory. Split a longer range into several calls, or
-/// raise the limits.
+/// raise the limits. A call that passes `maxBlocks` or `maxBytes` throws; the
+/// connection stays open.
 public struct FetchLimits: Codable, Sendable, Equatable {
     public var maxBlocks: Int = 10_000
     public var maxBytes: Int = 268_435_456
+    /// How much of a batch is read only to throw it away, after its call passed a
+    /// limit or was cancelled. The connection is closed when more follows.
+    public var maxDiscardedBytes: Int = 268_435_456
 
     public init() {}
 
@@ -115,5 +122,7 @@ public struct FetchLimits: Codable, Sendable, Equatable {
         let base = Self()
         maxBlocks = try c.decodeIfPresent(Int.self, forKey: .maxBlocks) ?? base.maxBlocks
         maxBytes = try c.decodeIfPresent(Int.self, forKey: .maxBytes) ?? base.maxBytes
+        maxDiscardedBytes =
+            try c.decodeIfPresent(Int.self, forKey: .maxDiscardedBytes) ?? base.maxDiscardedBytes
     }
 }

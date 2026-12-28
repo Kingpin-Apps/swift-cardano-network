@@ -42,11 +42,13 @@ public enum BlockFetchError: Error, Sendable {
     case malformedPoint(arrayLength: Int)
     /// The peer has no blocks in the range, or sent a batch without blocks.
     case emptyBatch
-    /// The peer sent more blocks than the range can hold, or than
-    /// `FetchLimits.maxBlocks` allows. The connection was closed.
+    /// The range holds more blocks than `FetchLimits.maxBlocks` allows. The
+    /// connection stays open, and the rest of the batch is thrown away.
+    /// If `limit` is the number of blocks that the range can hold, the peer sent
+    /// more than that, and the connection was closed.
     case tooManyBlocks(limit: Int)
     /// The blocks are larger together than `FetchLimits.maxBytes` allows.
-    /// The connection was closed.
+    /// The connection stays open, and the rest of the batch is thrown away.
     case batchTooLarge(limit: Int)
     /// The block at this place of the answer is not the one that belongs there.
     /// The connection was closed.

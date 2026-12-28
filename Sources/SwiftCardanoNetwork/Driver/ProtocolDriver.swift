@@ -26,6 +26,7 @@ public actor ProtocolDriver<Codec: ProtocolCodec> {
     private(set) public var state: any ProtocolState
     private let inboundIterator: SDUIteratorBox
     private let limits: ProtocolLimits
+    private let inboundStatus: InboundStatus
     /// Received bytes that are not a complete message yet, or belong to messages
     /// that were not asked for yet: the mux may put several in one segment.
     private var reassembler: MessageReassembler<Codec>
@@ -40,6 +41,24 @@ public actor ProtocolDriver<Codec: ProtocolCodec> {
         logger: Logger,
         limits: ProtocolLimits = .none
     ) {
+        self.init(
+            channel: channel, codec: codec, protocolID: protocolID, initialState: initialState,
+            inboundStream: inboundStream, protocolName: protocolName, logger: logger, limits: limits,
+            inboundStatus: InboundStatus())
+    }
+
+    /// - Parameter inboundStatus: What time limits need to know about `inboundStream`.
+    init(
+        channel: Channel,
+        codec: Codec,
+        protocolID: UInt16,
+        initialState: any ProtocolState,
+        inboundStream: AsyncStream<MuxSDU>,
+        protocolName: String,
+        logger: Logger,
+        limits: ProtocolLimits,
+        inboundStatus: InboundStatus
+    ) {
         self.channel = channel
         self.codec = codec
         self.protocolID = protocolID
@@ -48,6 +67,7 @@ public actor ProtocolDriver<Codec: ProtocolCodec> {
         self.protocolName = protocolName
         self.logger = logger
         self.limits = limits
+        self.inboundStatus = inboundStatus
         self.reassembler = MessageReassembler(codec: codec)
     }
 
@@ -137,7 +157,8 @@ public actor ProtocolDriver<Codec: ProtocolCodec> {
             )
         }
 
-        let watch = ChannelWatch(channel: channel, seconds: limits.receiveSeconds(state))
+        let watch = ChannelWatch(
+            channel: channel, seconds: limits.receiveSeconds(state), status: inboundStatus)
         defer { watch.done() }
 
         let message: Codec.Message
