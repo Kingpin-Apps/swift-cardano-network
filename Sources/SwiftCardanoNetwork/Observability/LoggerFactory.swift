@@ -13,12 +13,16 @@ import Logging
 /// bootstrap — the application remains free to configure its own log backend
 /// independently.
 public enum LoggerFactory {
-    // All three properties are written once at startup before any concurrent access;
-    // nonisolated(unsafe) opts them out of Swift 6 actor-isolation checks.
-    nonisolated(unsafe) private static var prefix: String = "cardano-network"
-    nonisolated(unsafe) private static var level: Logger.Level = .info
-    nonisolated(unsafe) private static var handlerFactory: @Sendable (String) -> any LogHandler =
-        { StreamLogHandler.standardError(label: $0) }
+    /// What new loggers are made from.
+    private struct Settings {
+        var config = LoggingConfig()
+        var makeHandler: @Sendable (String) -> any LogHandler =
+            { StreamLogHandler.standardError(label: $0) }
+    }
+
+    /// Connections are opened concurrently, and each may bring its own
+    /// `LoggingConfig`, so the settings are read and replaced as one value.
+    private static let settings = Locked(Settings())
 
     // MARK: - Public API
 
@@ -27,19 +31,19 @@ public enum LoggerFactory {
     /// Updates the label prefix, log level, and output destination for every logger
     /// created **after** this call. Previously created `Logger` instances are unaffected.
     public static func configure(_ config: LoggingConfig) {
-        prefix = config.labelPrefix
-        level = config.level
-        handlerFactory = makeHandlerFactory(for: config.destination)
+        let makeHandler = makeHandlerFactory(for: config.destination)
+        settings.withLock { $0 = Settings(config: config, makeHandler: makeHandler) }
     }
 
     /// Return a `Logger` labelled `<prefix>.<subsystem>` at the configured level.
     ///
     /// Logs are written to the destination configured via ``configure(_:)``,
-    /// defaulting to **standard output** when no configuration has been applied.
+    /// defaulting to **standard error** when no configuration has been applied.
     public static func logger(subsystem: String) -> Logger {
-        let label = "\(prefix).\(subsystem)"
-        var log = Logger(label: label, factory: handlerFactory)
-        log.logLevel = level
+        let current = settings.withLock { $0 }
+        let label = "\(current.config.labelPrefix).\(subsystem)"
+        var log = Logger(label: label, factory: current.makeHandler)
+        log.logLevel = current.config.level
         return log
     }
 
@@ -49,7 +53,7 @@ public enum LoggerFactory {
     /// left at its defaults is ignored, so it never overwrites what the host
     /// app set up with ``configure(_:)``.
     static func configure(fromConnection config: LoggingConfig) {
-        guard config != LoggingConfig() else { return }
+        guard config != LoggingConfig(), config != settings.withLock({ $0.config }) else { return }
         configure(config)
     }
 

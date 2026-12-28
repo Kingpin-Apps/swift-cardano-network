@@ -64,15 +64,53 @@ public enum CardanoMetrics {
 // MARK: - Convenience factory
 
 extension CardanoMetrics {
+    /// The active `MetricsConfig`. Process-wide, like the metrics system itself.
+    private static let active = Locked(MetricsConfig())
+
+    /// Apply the library's `MetricsConfig`.
+    ///
+    /// Applies to every metric recorded after this call, on all connections.
+    public static func configure(_ config: MetricsConfig) {
+        active.withLock { $0 = config }
+    }
+
+    /// Apply the metrics part of a connection's configuration.
+    ///
+    /// The `CardanoNode` factories call this on every connect. A configuration
+    /// left at its defaults is ignored, so it never overwrites what the host
+    /// app set up with ``configure(_:)``.
+    static func configure(fromConnection config: MetricsConfig) {
+        guard config != MetricsConfig() else { return }
+        configure(config)
+    }
+
     public static func counter(_ name: String, dimensions: [(String, String)] = []) -> Counter {
-        Counter(label: name, dimensions: dimensions)
+        let metric = identity(name, dimensions, config: active.withLock { $0 })
+        return Counter(label: metric.label, dimensions: metric.dimensions, factory: metric.factory)
     }
 
     public static func gauge(_ name: String, dimensions: [(String, String)] = []) -> Gauge {
-        Gauge(label: name, dimensions: dimensions)
+        let metric = identity(name, dimensions, config: active.withLock { $0 })
+        return Gauge(label: metric.label, dimensions: metric.dimensions, factory: metric.factory)
     }
 
     public static func timer(_ name: String, dimensions: [(String, String)] = []) -> Metrics.Timer {
-        Metrics.Timer(label: name, dimensions: dimensions)
+        let metric = identity(name, dimensions, config: active.withLock { $0 })
+        return Metrics.Timer(label: metric.label, dimensions: metric.dimensions, factory: metric.factory)
+    }
+
+    /// The label, dimensions and backend that `config` gives a metric.
+    static func identity(
+        _ name: String, _ dimensions: [(String, String)], config: MetricsConfig
+    ) -> (label: String, dimensions: [(String, String)], factory: any MetricsFactory) {
+        guard config.enabled else { return (name, dimensions, NOOPMetricsHandler.instance) }
+
+        let standardPrefix = "cardano_network_"
+        let label = name.hasPrefix(standardPrefix) && !config.namePrefix.isEmpty
+            ? "\(config.namePrefix)_\(name.dropFirst(standardPrefix.count))"
+            : name
+        // Sorted, so that a metric keeps one identity.
+        let extra = config.globalDimensions.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+        return (label, dimensions + extra, MetricsSystem.factory)
     }
 }
