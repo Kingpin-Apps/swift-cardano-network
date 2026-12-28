@@ -79,7 +79,7 @@ public struct StakePoolParams: Serializable {
         for entry in entries {
             dict.append((try entry.poolOperator.toPrimitive(), try entry.params.toPrimitive()))
         }
-        return .frozenDict(Dictionary(uniqueKeysWithValues: dict))
+        return .frozenDict(try LedgerCBOR.dictionary(dict))
     }
 
 }

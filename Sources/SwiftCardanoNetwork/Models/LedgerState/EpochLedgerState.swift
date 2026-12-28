@@ -3,7 +3,8 @@ import SwiftCardanoCore
 
 /// Partial decode of the Conway `LedgerState`, contained in `CurrentEpochState`.
 ///
-/// Wire format: a 2-element CBOR array `[utxoState, certState]`.
+/// Wire format: a CBOR array `[certState, utxoState]`. Newer ledger versions add
+/// a third element, which is not read.
 /// `utxoState` is itself a 5- or 6-element array:
 /// ```
 /// [ utxo, deposited, fees, govState, stakeDistr, donation? ]
@@ -27,15 +28,22 @@ public struct EpochLedgerState: Serializable {
     // MARK: - Typed sub-structures
 
     /// Conway governance state (proposals, committee, constitution, protocol params, DRep state).
-    /// `nil` on nodes that encode this as a non-governance-state value (e.g. pre-Conway ppups).
+    /// `nil` when the value is not a Conway governance state (e.g. pre-Conway ppups) or could
+    /// not be decoded; ``rawGovState`` always has what the node sent.
     public let govState: GovernanceState?
 
     /// Incremental stake distribution accumulated from UTxO entries within the current epoch.
-    /// `nil` when the node encodes an empty or non-decodable value.
+    /// `nil` when the value could not be decoded; ``rawStakeDistr`` always has what the node sent.
     public let stakeDistr: IncrementalStake?
 
+    /// The governance state as the node sent it, or `nil` in a value made without it.
+    public let rawGovState: Primitive?
+
+    /// The stake distribution as the node sent it, or `nil` in a value made without it.
+    public let rawStakeDistr: Primitive?
+
     /// Certificate and delegation state (DState accounts, PState pool registrations, VState governance).
-    /// `nil` when the node sends an incompatible or empty cert state (e.g. minimal test fixtures).
+    /// Always set in a decoded value; `nil` only in a value made without it.
     public let certState: CertState?
 
     // MARK: - UTxO set
@@ -97,47 +105,48 @@ public struct EpochLedgerState: Serializable {
         self.stakeDistr = stakeDistr
         self.certState  = certState
         self.rawUtxo    = rawUtxo
+        self.rawGovState = nil
+        self.rawStakeDistr = nil
     }
 
     public init(from primitive: Primitive) throws {
-        // LedgerState = [UTxOState, CertState]
+        // LedgerState = [CertState, UTxOState, ...]
         guard case .list(let ls) = primitive, ls.count >= 2 else {
             throw LedgerStateDecodingError.unexpectedFormat(
-                "EpochLedgerState: expected [utxoState, certState]"
+                "EpochLedgerState: expected [certState, utxoState]"
             )
         }
 
         // UTxOState = [utxo, deposited, fees, govState, stakeDistr, donation?]
-        guard case .list(let us) = ls[0], us.count >= 3 else {
+        guard case .list(let us) = ls[1], us.count == 5 || us.count == 6 else {
             throw LedgerStateDecodingError.unexpectedFormat(
-                "EpochLedgerState: expected UTxOState array of ≥3 elements"
+                "EpochLedgerState: expected UTxOState array of 5 or 6 elements"
             )
         }
-        certState = ls.count > 1 ? (try? CertState(from: ls[1])) : nil
+        certState = try CertState(from: ls[0])
         rawUtxo   = us[0]
-        deposited = (try? Self.decodeUInt(us[1], label: "deposited")) ?? 0
-        fees      = (try? Self.decodeUInt(us[2], label: "fees")) ?? 0
-        govState  = us.count > 3 ? (try? GovernanceState(from: us[3])) : nil
-        stakeDistr = us.count > 4 ? (try? IncrementalStake(from: us[4])) : nil
-        donation   = us.count > 5 ? (try? Self.decodeUInt(us[5], label: "donation")) ?? 0 : 0
+        deposited = try Self.decodeUInt(us[1], label: "deposited")
+        fees      = try Self.decodeUInt(us[2], label: "fees")
+        donation  = us.count > 5 ? try Self.decodeUInt(us[5], label: "donation") : 0
+        // These two differ between eras and node versions. A form that is not
+        // known leaves them nil next to the raw value, so nothing is hidden.
+        rawGovState   = us[3]
+        govState      = try? GovernanceState(from: us[3])
+        rawStakeDistr = us[4]
+        stakeDistr    = try? IncrementalStake(from: us[4])
     }
 
     public func toPrimitive() throws -> Primitive {
-        let certPrimitive: Primitive
-        if let cs = certState {
-            certPrimitive = try cs.toPrimitive()
-        } else {
-            certPrimitive = .list([])
-        }
+        let certPrimitive = try (certState ?? CertState()).toPrimitive()
         let utxoState = Primitive.list([
             rawUtxo,
             .uint(UInt64(deposited)),
             .uint(UInt64(fees)),
-            try govState?.toPrimitive() ?? .list([]),
-            try stakeDistr?.toPrimitive() ?? .list([]),
+            try govState?.toPrimitive() ?? rawGovState ?? .list([]),
+            try (stakeDistr?.toPrimitive() ?? rawStakeDistr) ?? .list([]),
             .uint(UInt64(donation)),
         ])
-        return .list([utxoState, certPrimitive])
+        return .list([certPrimitive, utxoState])
     }
 
     private static func decodeUInt(_ p: Primitive, label: String) throws -> UInt64 {

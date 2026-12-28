@@ -15,22 +15,20 @@ import Testing
     // accountState = array(2) [uint(100), uint(200)]
     //   0x82 0x18 0x64 0x18 0xC8
     //
-    // ledgerState = array(2) [utxoState, certState]
+    // ledgerState = array(2) [certState, utxoState]
     //   utxoState = array(5) [map(0), uint(0), uint(0), array(0), array(0)]
     //     0x85 0xA0 0x00 0x00 0x80 0x80
-    //   certState = array(0)  0x80
-    //   → 0x82 0x85 0xA0 0x00 0x00 0x80 0x80 0x80
     //
-    // snapshots = array(4) [array(0), array(0), array(0), uint(0)]
-    //   0x84 0x80 0x80 0x80 0x00
+    // snapshots = array(4) [mark, set, go, uint(0)], each snapshot three empty maps
     //
     // nonMyopic = array(2) [map(0), uint(0)]
     //   0x82 0xA0 0x00
     private static let minimalCBOR: [UInt8] = [
         0x84,                                               // array(4)
         0x82, 0x18, 0x64, 0x18, 0xC8,                      // accountState [100, 200]
-        0x82, 0x85, 0xA0, 0x00, 0x00, 0x80, 0x80, 0x80,    // ledgerState
-        0x84, 0x80, 0x80, 0x80, 0x00,                      // snapshots
+    ] + [0x82] + LedgerStateFixture.emptyCertStateBytes + [  // ledgerState
+        0x85, 0xA0, 0x00, 0x00, 0x80, 0x80,
+    ] + LedgerStateFixture.emptySnapshotsBytes + [  // snapshots
         0x82, 0xA0, 0x00,                                  // nonMyopic
     ]
 
@@ -51,7 +49,7 @@ import Testing
 
     @Test("decodes deposited and fees from a ledgerState with non-zero values")
     func decodesNonZeroLedgerStateScalars() throws {
-        // LedgerState = [ [utxo, deposited, fees, govState, stakeDistr], certState ]
+        // LedgerState = [ certState, [utxo, deposited, fees, govState, stakeDistr] ]
         let utxoState = Primitive.list([
             .dict([:]),             // utxo
             .uint(5_000_000_000),   // deposited
@@ -59,11 +57,14 @@ import Testing
             .list([]),              // govState
             .list([]),              // stakeDistr
         ])
-        let ledger = Primitive.list([utxoState, .list([])])
+        let ledger = Primitive.list([LedgerStateFixture.emptyCertState, utxoState])
         let primitive = Primitive.list([
             .list([.uint(1), .uint(2)]),  // accountState
             ledger,
-            .list([.list([]), .list([]), .list([]), .uint(999)]),  // snapshots
+            .list([
+                LedgerStateFixture.emptySnapshot, LedgerStateFixture.emptySnapshot,
+                LedgerStateFixture.emptySnapshot, .uint(999),
+            ]),  // snapshots
             .list([.dict([:]), .uint(42)]),                        // nonMyopic
         ])
         let state = try CurrentEpochState(from: primitive)
@@ -85,8 +86,11 @@ import Testing
         ])
         let primitive = Primitive.list([
             .list([.uint(0), .uint(0)]),
-            .list([utxoState, .list([])]),
-            .list([.list([]), .list([]), .list([]), .uint(0)]),
+            .list([LedgerStateFixture.emptyCertState, utxoState]),
+            .list([
+                LedgerStateFixture.emptySnapshot, LedgerStateFixture.emptySnapshot,
+                LedgerStateFixture.emptySnapshot, .uint(0),
+            ]),
             .list([.dict([:]), .uint(0)]),
         ])
         let state = try CurrentEpochState(from: primitive)
@@ -98,11 +102,14 @@ import Testing
         let primitive = Primitive.list([
             .list([.uint(0), .uint(0)]),  // accountState
             .list([
+                LedgerStateFixture.emptyCertState,
                 .list([.dict([:]), .uint(0), .uint(0), .list([]), .list([])]),
-                .list([]),
             ]),                           // ledgerState
             // 5-element: [mark, markPoolDistr, set, go, fee]
-            .list([.list([]), .dict([:]), .list([]), .list([]), .uint(500)]),
+            .list([
+                LedgerStateFixture.emptySnapshot, .dict([:]), LedgerStateFixture.emptySnapshot,
+                LedgerStateFixture.emptySnapshot, .uint(500),
+            ]),
             .list([.dict([:]), .uint(0)]),
         ])
         let state = try CurrentEpochState(from: primitive)

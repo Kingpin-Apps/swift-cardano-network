@@ -178,9 +178,8 @@ public struct DebugLedgerState: Serializable {
 
     /// Decode `StrictMaybe (PulsingRewUpdate)`: `[]` = Nothing, `[inner]` = Just(inner).
     private static func decodeStrictMaybePulsingRewUpdate(_ p: Primitive) throws -> PulsingRewUpdate? {
-        guard case .list(let items) = p else { return nil }
-        guard let first = items.first else { return nil }
-        return try PulsingRewUpdate(from: first)
+        try LedgerCBOR.strictMaybe(p, "DebugLedgerState pulsingRewUpdate")
+            .map { try PulsingRewUpdate(from: $0) }
     }
 
     /// Decode a `BlocksMade` value: CBOR map `{ pool_issuer_key_hash → block_count }`.
@@ -225,7 +224,7 @@ public struct DebugLedgerState: Serializable {
         for (k, v) in m {
             dict.append((.bytes(k), .uint(UInt64(v))))
         }
-        return .frozenDict(Dictionary(uniqueKeysWithValues: dict))
+        return .frozenDict(try LedgerCBOR.dictionary(dict))
     }
 }
 

@@ -127,7 +127,7 @@ public struct StakeSnapshots: Serializable {
             poolPairs.append((try entry.poolOperator.toPrimitive(), snapshot))
         }
         return .list([
-            .frozenDict(Dictionary(uniqueKeysWithValues: poolPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(poolPairs)),
             .uint(UInt64(totalStakeMark)),
             .uint(UInt64(totalStakeSet)),
             .uint(UInt64(totalStakeGo)),

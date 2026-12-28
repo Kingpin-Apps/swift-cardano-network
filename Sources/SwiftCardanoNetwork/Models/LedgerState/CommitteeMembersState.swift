@@ -34,11 +34,13 @@ public struct CommitteeMembersFilter: Sendable {
 /// Wire format:
 /// - `[0, hot_credential]` = Authorised
 /// - `[1]`                 = NotAuthorised
-/// - `[2, hot_credential]` = Resigned (with the credential used when resigning)
+/// - `[2, [anchor?]]`      = Resigned, with the anchor the member gave, if any
 public enum HotCredentialStatus: Serializable {
     case authorised(CommitteeHotCredential)
     case notAuthorised
-    case resigned(CommitteeHotCredential)
+    /// The member resigned. The ledger sends the anchor given with the
+    /// resignation, if any; it does not send a hot credential.
+    case resigned(LedgerAnchor?)
 
     public init(from primitive: Primitive) throws {
         guard case .list(let items) = primitive, !items.isEmpty else {
@@ -65,9 +67,11 @@ public enum HotCredentialStatus: Serializable {
         case 2:
             guard items.count >= 2 else {
                 throw LedgerStateDecodingError.unexpectedFormat(
-                    "HotCredentialStatus: Resigned missing credential")
+                    "HotCredentialStatus: Resigned missing the optional anchor")
             }
-            self = .resigned(try CommitteeHotCredential(from: items[1]))
+            self = .resigned(
+                try LedgerCBOR.strictMaybe(items[1], "HotCredentialStatus anchor")
+                    .map { try LedgerAnchor(from: $0) })
         default:
             throw LedgerStateDecodingError.unexpectedFormat(
                 "HotCredentialStatus: unknown tag \(code)")
@@ -78,7 +82,8 @@ public enum HotCredentialStatus: Serializable {
         switch self {
         case .authorised(let c):  return .list([.uint(0), try c.toPrimitive()])
         case .notAuthorised:      return .list([.uint(1)])
-        case .resigned(let c):    return .list([.uint(2), try c.toPrimitive()])
+        case .resigned(let anchor):
+            return .list([.uint(2), .list(try anchor.map { [try $0.toPrimitive()] } ?? [])])
         }
     }
 }
@@ -89,8 +94,7 @@ extension HotCredentialStatus {
         case (.notAuthorised, .notAuthorised): return true
         case (.authorised(let l), .authorised(let r)):
             return (try? l.toPrimitive()) == (try? r.toPrimitive())
-        case (.resigned(let l), .resigned(let r)):
-            return (try? l.toPrimitive()) == (try? r.toPrimitive())
+        case (.resigned(let l), .resigned(let r)): return l == r
         default: return false
         }
     }
@@ -101,9 +105,9 @@ extension HotCredentialStatus {
         case .authorised(let c):
             hasher.combine(0)
             if let p = try? c.toPrimitive() { p.hash(into: &hasher) }
-        case .resigned(let c):
+        case .resigned(let anchor):
             hasher.combine(2)
-            if let p = try? c.toPrimitive() { p.hash(into: &hasher) }
+            hasher.combine(anchor)
         }
     }
 }
@@ -137,16 +141,19 @@ public enum MemberStatus: UInt64, Serializable {
 
 /// The anticipated change to a committee member's status next epoch.
 ///
-/// Wire format: a CBOR list where the first element is the tag:
-/// - `[0]` = NoChangeExpiration — term expiry unchanged
-/// - `[1]` = NoChangeTermExpiration — no term-expiration change
-/// - `[2, epochNo]` = TermAdjusted — term adjusted to the given epoch
-/// - `[3]` = MemberNotFound — member not found in the next committee
+/// The cases have the names and numbers of the ledger's own type. Wire format:
+/// a CBOR list where the first element is the tag:
+/// - `[0]` = ToBeEnacted — the member joins the committee next epoch
+/// - `[1]` = ToBeRemoved — the member leaves the committee next epoch
+/// - `[2]` = NoChangeExpected
+/// - `[3]` = ToBeExpired — the member's term ends next epoch
+/// - `[4, epochNo]` = TermAdjusted — the term changes to end at the given epoch
 public enum NextEpochChange: Serializable {
-    case noChangeExpiration
-    case noChangeTermExpiration
+    case toBeEnacted
+    case toBeRemoved
+    case noChangeExpected
+    case toBeExpired
     case termAdjusted(UInt64)
-    case memberNotFound
 
     public init(from primitive: Primitive) throws {
         guard case .list(let items) = primitive, !items.isEmpty else {
@@ -162,21 +169,16 @@ public enum NextEpochChange: Serializable {
                 "NextEpochChange: expected uint tag, got \(items[0])")
         }
         switch tag {
-        case 0: self = .noChangeExpiration
-        case 1: self = .noChangeTermExpiration
-        case 2:
+        case 0: self = .toBeEnacted
+        case 1: self = .toBeRemoved
+        case 2: self = .noChangeExpected
+        case 3: self = .toBeExpired
+        case 4:
             guard items.count >= 2 else {
                 throw LedgerStateDecodingError.unexpectedFormat(
                     "NextEpochChange: TermAdjusted missing epochNo")
             }
-            switch items[1] {
-            case .uint(let u): self = .termAdjusted(UInt64(u))
-            case .int(let i) where i >= 0: self = .termAdjusted(UInt64(i))
-            default:
-                throw LedgerStateDecodingError.unexpectedFormat(
-                    "NextEpochChange: TermAdjusted epochNo must be uint")
-            }
-        case 3: self = .memberNotFound
+            self = .termAdjusted(try LedgerCBOR.uint(items[1], "NextEpochChange TermAdjusted epochNo"))
         default:
             throw LedgerStateDecodingError.unexpectedFormat(
                 "NextEpochChange: unknown tag \(tag)")
@@ -185,10 +187,11 @@ public enum NextEpochChange: Serializable {
 
     public func toPrimitive() throws -> Primitive {
         switch self {
-        case .noChangeExpiration:     return .list([.uint(0)])
-        case .noChangeTermExpiration: return .list([.uint(1)])
-        case .termAdjusted(let e):   return .list([.uint(2), .uint(UInt64(e))])
-        case .memberNotFound:         return .list([.uint(3)])
+        case .toBeEnacted:         return .list([.uint(0)])
+        case .toBeRemoved:         return .list([.uint(1)])
+        case .noChangeExpected:    return .list([.uint(2)])
+        case .toBeExpired:         return .list([.uint(3)])
+        case .termAdjusted(let e): return .list([.uint(4), .uint(e)])
         }
     }
 }
@@ -235,7 +238,8 @@ public struct CommitteeMemberState: Serializable {
         }
         hotCredentialStatus = try HotCredentialStatus(from: f[0])
         memberStatus        = try MemberStatus(from: f[1])
-        termExpiry          = Self.decodeStrictMaybeUInt64(f[2])
+        termExpiry          = try LedgerCBOR.strictMaybe(f[2], "CommitteeMemberState expiry")
+            .map { try LedgerCBOR.uint($0, "CommitteeMemberState expiry") }
         nextEpochChange     = try NextEpochChange(from: f[3])
     }
 
@@ -248,15 +252,6 @@ public struct CommitteeMemberState: Serializable {
             try nextEpochChange.toPrimitive(),
         ])
     }
-
-    private static func decodeStrictMaybeUInt64(_ p: Primitive) -> UInt64? {
-        guard case .list(let items) = p, let first = items.first else { return nil }
-        switch first {
-        case .uint(let u): return UInt64(u)
-        case .int(let i) where i >= 0: return UInt64(i)
-        default: return nil
-        }
-    }
 }
 
 // MARK: - Response
@@ -266,11 +261,11 @@ public struct CommitteeMemberState: Serializable {
 /// Returned by `GetCommitteeMembersState` (query tag 27).
 ///
 /// Wire format: a CBOR list `[membersState, threshold, currentEpoch]` where:
-/// - `membersState`: `{ cold_credential → [hotCredStatus, memberStatus, [expiry?], [nextEpochChange]] }`
-///   - `hotCredStatus`: `[0, hot_cred]` = Authorised, `[1]` = NotAuthorised, `[2, hot_cred]` = Resigned
+/// - `membersState`: `{ cold_credential → [hotCredStatus, memberStatus, [expiry?], nextEpochChange] }`
+///   - `hotCredStatus`: `[0, hot_cred]` = Authorised, `[1]` = NotAuthorised, `[2, [anchor?]]` = Resigned
 ///   - `memberStatus`: 0 = Active, 1 = Expired, 2 = Unrecognised
 ///   - `expiry`: `StrictMaybe EpochNo` — `[]` (none) or `[epochNo]`
-///   - `nextEpochChange`: opaque enum payload (e.g. `[2]`)
+///   - `nextEpochChange`: see `NextEpochChange` (e.g. `[2]`)
 /// - `threshold`: `StrictMaybe (tag-30 Fraction)` — `[]` (none) or `[fraction]`
 /// - `currentEpoch`: `UInt64`
 /// A single committee member's full state record (cold credential paired with
@@ -339,42 +334,14 @@ public struct CommitteeMembersState: Serializable {
             )
         }
 
-        threshold = try Self.parseStrictMaybeFraction(outer[1], label: "threshold")
+        threshold = try LedgerCBOR.strictMaybe(outer[1], "CommitteeMembersState threshold")
+            .map { try LedgerCBOR.fraction($0, "CommitteeMembersState threshold") }
 
         switch outer[2] {
         case .uint(let u): currentEpoch = UInt64(u)
         case .int(let i) where i >= 0: currentEpoch = UInt64(i)
         default:
             throw LedgerStateDecodingError.unexpectedFormat("CommitteeMembersState: expected uint for currentEpoch")
-        }
-    }
-
-    private static func parseStrictMaybeFraction(_ prim: Primitive, label: String) throws -> Fraction? {
-        guard case .list(let items) = prim, let first = items.first else { return nil }
-        if case .unitInterval(let ui) = first {
-            return Fraction(numerator: Int64(ui.numerator), denominator: Int64(ui.denominator))
-        }
-        if case .cborTag(let tag) = first, tag.tag == 30, case .list(let elems) = tag.value, elems.count == 2 {
-            return Fraction(
-                numerator: try readInt(elems[0], label: "\(label).numerator"),
-                denominator: try readInt(elems[1], label: "\(label).denominator")
-            )
-        }
-        if case .list(let elems) = first, elems.count == 2 {
-            return Fraction(
-                numerator: try readInt(elems[0], label: "\(label).numerator"),
-                denominator: try readInt(elems[1], label: "\(label).denominator")
-            )
-        }
-        throw LedgerStateDecodingError.unexpectedFormat("CommitteeMembersState: expected rational for \(label), got \(first)")
-    }
-
-    private static func readInt(_ prim: Primitive, label: String) throws -> Int64 {
-        switch prim {
-        case .int(let v): return v
-        case .uint(let v): return Int64(v)
-        default:
-            throw LedgerStateDecodingError.unexpectedFormat("CommitteeMembersState: expected integer for \(label)")
         }
     }
 
@@ -389,7 +356,7 @@ public struct CommitteeMembersState: Serializable {
         let thresholdPrim: Primitive = try threshold.map { try .list([$0.toPrimitive()]) } ?? .list([])
 
         return .list([
-            .frozenDict(Dictionary(uniqueKeysWithValues: memberPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(memberPairs)),
             thresholdPrim,
             .uint(UInt64(currentEpoch)),
         ])

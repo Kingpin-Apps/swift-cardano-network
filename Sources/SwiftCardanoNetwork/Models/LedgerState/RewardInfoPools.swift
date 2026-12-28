@@ -150,7 +150,7 @@ public struct RewardInfoPools: Serializable {
             poolPairs.append((try p.poolOperator.toPrimitive(), poolPrim))
         }
 
-        return .list([globalPrim, .frozenDict(Dictionary(uniqueKeysWithValues: poolPairs))])
+        return .list([globalPrim, .frozenDict(try LedgerCBOR.dictionary(poolPairs))])
     }
 
     public static func == (lhs: RewardInfoPools, rhs: RewardInfoPools) -> Bool {
@@ -180,33 +180,8 @@ public struct RewardInfoPools: Serializable {
         }
     }
 
-    /// Decode a tag-30 rational that may surface as `.unitInterval`, `.cborTag(30)`, or a bare list.
     private static func readFraction(_ prim: Primitive, label: String) throws -> Fraction {
-        if case .unitInterval(let ui) = prim {
-            return Fraction(numerator: Int64(ui.numerator), denominator: Int64(ui.denominator))
-        }
-        if case .cborTag(let tag) = prim, tag.tag == 30, case .list(let elems) = tag.value, elems.count == 2 {
-            return Fraction(
-                numerator: try readInt(elems[0], label: "\(label).numerator"),
-                denominator: try readInt(elems[1], label: "\(label).denominator")
-            )
-        }
-        if case .list(let elems) = prim, elems.count == 2 {
-            return Fraction(
-                numerator: try readInt(elems[0], label: "\(label).numerator"),
-                denominator: try readInt(elems[1], label: "\(label).denominator")
-            )
-        }
-        throw LedgerStateDecodingError.unexpectedFormat("RewardInfoPools: expected rational for \(label), got \(prim)")
-    }
-
-    private static func readInt(_ prim: Primitive, label: String) throws -> Int64 {
-        switch prim {
-        case .int(let v): return v
-        case .uint(let v): return Int64(v)
-        default:
-            throw LedgerStateDecodingError.unexpectedFormat("RewardInfoPools: expected integer for \(label)")
-        }
+        try LedgerCBOR.fraction(prim, "RewardInfoPools: \(label)")
     }
 
     private static func readDouble(_ prim: Primitive, label: String) throws -> Double {

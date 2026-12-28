@@ -40,7 +40,7 @@ public struct NonMyopicState: Serializable {
         }
         let likelDict: Primitive = pairs.isEmpty
             ? .dict([:])
-            : .frozenDict(Dictionary(uniqueKeysWithValues: pairs))
+            : .frozenDict(try LedgerCBOR.dictionary(pairs))
         return .list([likelDict, .uint(UInt64(rewardPot))])
     }
 

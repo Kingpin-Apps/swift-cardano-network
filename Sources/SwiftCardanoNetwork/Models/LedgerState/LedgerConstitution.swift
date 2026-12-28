@@ -24,7 +24,7 @@ public struct LedgerConstitution: Serializable {
             throw LedgerStateDecodingError.unexpectedFormat("LedgerConstitution: expected [anchor, script_hash]")
         }
         anchor = try Self.parseAnchor(from: elems[0])
-        scriptHash = Self.parseOptionalBytes(from: elems[1])
+        scriptHash = try Self.parseOptionalBytes(from: elems[1])
     }
 
     public func toPrimitive() throws -> Primitive {
@@ -61,12 +61,14 @@ public struct LedgerConstitution: Serializable {
         return LedgerAnchor(url: url, dataHash: dataHash)
     }
 
-    private static func parseOptionalBytes(from p: Primitive) -> Data? {
+    private static func parseOptionalBytes(from p: Primitive) throws -> Data? {
         switch p {
         case .bytes(let d): return d
         case .byteArray(let b): return Data(b)
         case .null: return nil
-        default: return nil
+        default:
+            throw LedgerStateDecodingError.unexpectedFormat(
+                "LedgerConstitution: script hash must be bytes or null, got \(p)")
         }
     }
 }

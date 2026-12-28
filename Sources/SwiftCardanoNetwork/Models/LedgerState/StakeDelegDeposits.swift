@@ -59,7 +59,7 @@ public struct StakeDelegDeposits: Serializable {
             let key = try entry.credential.toPrimitive()
             pairs.append((key, .uint(UInt64(entry.deposit))))
         }
-        return .frozenDict(Dictionary(uniqueKeysWithValues: pairs))
+        return .frozenDict(try LedgerCBOR.dictionary(pairs))
     }
 
     public func hash(into hasher: inout Hasher) {

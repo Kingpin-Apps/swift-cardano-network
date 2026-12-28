@@ -69,6 +69,9 @@ extension IncrementalStakePointerEntry: Hashable {
 /// - `credentialsMap`: `{ StakeCredential → Lovelace }` — stake indexed by credential.
 /// - `pointersMap`: `{ Ptr → Lovelace }` — stake indexed by stake pointer (legacy; empty in Conway).
 ///
+/// The Conway era has no pointers, and its nodes may send the credentials map
+/// alone. Both forms are read.
+///
 /// Both maps use the same key encoding as `GetFilteredDelegationsAndRewardAccounts`:
 /// `StakeCredential` is `[0, bytes(28)]` for key hash or `[1, bytes(28)]` for script hash.
 /// `Ptr` is `[slotNo, txIndex, certIndex]`.
@@ -89,6 +92,11 @@ public struct IncrementalStake: Serializable {
     }
 
     public init(from primitive: Primitive) throws {
+        if LedgerCBOR.pairsIfMap(primitive) != nil {
+            credentials = try Self.parseCredentialsMap(primitive)
+            pointers    = []
+            return
+        }
         guard case .list(let f) = primitive, f.count >= 2 else {
             throw LedgerStateDecodingError.unexpectedFormat(
                 "IncrementalStake: expected [credentialsMap, pointersMap]")
@@ -107,8 +115,8 @@ public struct IncrementalStake: Serializable {
             ptrPairs.append((entry.pointer.toPrimitive(), .uint(UInt64(entry.lovelace))))
         }
         return .list([
-            .frozenDict(Dictionary(uniqueKeysWithValues: credPairs)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: ptrPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(credPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(ptrPairs)),
         ])
     }
 
