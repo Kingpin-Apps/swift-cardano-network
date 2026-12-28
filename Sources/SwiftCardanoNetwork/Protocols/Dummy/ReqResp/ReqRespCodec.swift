@@ -22,11 +22,11 @@ import NIOCore
 /// let codec = ReqRespCodec<ByteBuffer, ByteBuffer>.raw()
 ///
 /// // Or custom payloads:
-/// let codec = ReqRespCodec<String, Int>(
+/// let codec = ReqRespCodec<String, UInt64>(
 ///     encodeRequest:  { val, buf in CBORLite.writeText(val, into: &buf) },
 ///     decodeRequest:  { buf in try CBORLite.readText(from: &buf) },
-///     encodeResponse: { val, buf in CBORLite.writeUInt(UInt64(val), into: &buf) },
-///     decodeResponse: { buf in Int(try CBORLite.readUInt(from: &buf)) }
+///     encodeResponse: { val, buf in CBORLite.writeUInt(val, into: &buf) },
+///     decodeResponse: { buf in try CBORLite.readUInt(from: &buf) }
 /// )
 /// ```
 public struct ReqRespCodec<Request: Sendable, Response: Sendable>: ProtocolCodec, Sendable {

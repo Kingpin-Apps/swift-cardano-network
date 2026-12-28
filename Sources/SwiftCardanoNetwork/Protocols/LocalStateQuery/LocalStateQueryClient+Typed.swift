@@ -27,10 +27,9 @@ extension RawResult {
         if CBORLite.peekMajorType(from: buf) == CBORLite.majorTag {
             _ = try CBORLite.readTag(from: &buf)
         }
-        let pairCount = try CBORLite.readMapHeader(from: &buf)
+        // The ledger writes maps of more than 23 entries with an indefinite length.
         var utxos: [UTxO] = []
-        utxos.reserveCapacity(pairCount)
-        for _ in 0..<pairCount {
+        try CBORLite.forEachMapEntry(in: &buf) { buf in
             let keyData = Data(try CBORLite.readValueBuffer(from: &buf).readableBytesView)
             let valueData = Data(try CBORLite.readValueBuffer(from: &buf).readableBytesView)
             let input = try TransactionInput.fromCBOR(data: keyData)
@@ -94,10 +93,13 @@ extension LocalStateQueryClient {
         let result = try await query(q)
         var buf = result.rawCBOR
         // Maybe PParams: [] = Nothing (no future params), [params] = Just params
-        let count = try CBORLite.readArrayHeader(from: &buf)
-        guard count == 1 else { return nil }
-        let data = Data(try CBORLite.readValueBuffer(from: &buf).readableBytesView)
-        return try ProtocolParameters.fromCBOR(data: data)
+        let params = try CBORLite.readArray(from: &buf) { try CBORLite.readValueBuffer(from: &$0) }
+        guard params.count <= 1 else {
+            throw LocalStateQueryError.unexpectedArrayLength(params.count)
+        }
+        return try params.first.map {
+            try ProtocolParameters.fromCBOR(data: Data($0.readableBytesView))
+        }
     }
 
     // MARK: Ledger tip

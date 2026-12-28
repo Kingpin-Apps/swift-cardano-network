@@ -67,7 +67,7 @@ public struct HandshakeCodec: ProtocolCodec, Sendable {
             return .proposeVersions(table.reduce(into: [:]) { $0[$1.version] = $1.versionData })
 
         case 1:
-            let version = UInt16(try readCBORUInt(from: &buf))
+            let version = try readCBORUInt(as: UInt16.self, from: &buf)
             let (vd, _) = try readHandshakeVersionData(from: &buf, mode: mode)
             return .acceptVersion(version, vd)
 
@@ -142,7 +142,7 @@ struct HandshakeQueryCodec: ProtocolCodec, Sendable {
             let table = try readHandshakeVersionTable(from: &buf, mode: mode)
             return .proposeVersions(table.reduce(into: [:]) { $0[$1.version] = $1.versionData })
         case 1:
-            let version = UInt16(try readCBORUInt(from: &buf))
+            let version = try readCBORUInt(as: UInt16.self, from: &buf)
             let (vd, peras) = try readHandshakeVersionData(from: &buf, mode: mode)
             return .acceptVersion(version, vd, perasSupport: peras)
         case 2:
@@ -189,7 +189,7 @@ private func readHandshakeVersionTable(
     let mapLen = try readCBORMapHeader(from: &buf)
     var versions: [QueriedVersion] = []
     for _ in 0..<mapLen {
-        let version = UInt16(try readCBORUInt(from: &buf))
+        let version = try readCBORUInt(as: UInt16.self, from: &buf)
         let (vd, peras) = try readHandshakeVersionData(from: &buf, mode: mode)
         versions.append(QueriedVersion(version: version, versionData: vd, perasSupport: peras))
     }
@@ -239,9 +239,9 @@ private func readHandshakeVersionData(
     case .nodeToNode:
         let count = try readCBORArrayHeader(from: &buf)
         guard count >= 2 else { throw HandshakeError.malformedVersionData }
-        let magic = UInt32(try readCBORUInt(from: &buf))
+        let magic = try readCBORUInt(as: UInt32.self, from: &buf)
         let initiatorOnly = try readCBORBool(from: &buf)
-        let peerSharing: UInt8? = count >= 3 ? UInt8(try readCBORUInt(from: &buf)) : nil
+        let peerSharing: UInt8? = count >= 3 ? try readCBORUInt(as: UInt8.self, from: &buf) : nil
         let query: Bool? = count >= 4 ? try readCBORBool(from: &buf) : nil
         let peras: Bool? = count >= 5 ? try readCBORBool(from: &buf) : nil
         for _ in 5..<max(count, 5) { try skipCBORItem(from: &buf) }
@@ -253,12 +253,12 @@ private func readHandshakeVersionData(
         if peekIsCBORArray(buf) {
             let count = try readCBORArrayHeader(from: &buf)
             guard count >= 1 else { throw HandshakeError.malformedVersionData }
-            let magic = UInt32(try readCBORUInt(from: &buf))
+            let magic = try readCBORUInt(as: UInt32.self, from: &buf)
             let query = count >= 2 ? try readCBORBool(from: &buf) : false
             for _ in 2..<max(count, 2) { try skipCBORItem(from: &buf) }
             return (.nodeToClient(networkMagic: magic, query: query), nil)
         } else {
-            let magic = UInt32(try readCBORUInt(from: &buf))
+            let magic = try readCBORUInt(as: UInt32.self, from: &buf)
             return (.nodeToClient(networkMagic: magic, query: false), nil)
         }
     }
@@ -293,16 +293,16 @@ private func readHandshakeRefuseReason(from buf: inout ByteBuffer) throws -> Ref
     case 0:
         let n = count > 1 ? try readCBORArrayHeader(from: &buf) : 0
         var versions: [UInt16] = []
-        for _ in 0..<n { versions.append(UInt16(try readCBORUInt(from: &buf))) }
+        for _ in 0..<n { versions.append(try readCBORUInt(as: UInt16.self, from: &buf)) }
         return .versionMismatch(versions)
     case 1:
         guard count == 3 else { throw HandshakeError.malformedMessage }
-        let v = UInt16(try readCBORUInt(from: &buf))
+        let v = try readCBORUInt(as: UInt16.self, from: &buf)
         let msg = try readCBORText(from: &buf)
         return .handshakeDecodeError(v, msg)
     case 2:
         guard count == 3 else { throw HandshakeError.malformedMessage }
-        let v = UInt16(try readCBORUInt(from: &buf))
+        let v = try readCBORUInt(as: UInt16.self, from: &buf)
         let msg = try readCBORText(from: &buf)
         return .refused(v, msg)
     default:
@@ -406,6 +406,16 @@ private func readCBORUInt(from buf: inout ByteBuffer) throws -> UInt64 {
     let head = try readCBORHead(from: &buf)
     guard head.major == 0 else { throw HandshakeError.malformedMessage }
     return head.value
+}
+
+/// Read an unsigned integer that has to fit in `T`.
+private func readCBORUInt<T: FixedWidthInteger & UnsignedInteger>(
+    as type: T.Type, from buf: inout ByteBuffer
+) throws -> T {
+    guard let value = T(exactly: try readCBORUInt(from: &buf)) else {
+        throw HandshakeError.malformedMessage
+    }
+    return value
 }
 
 private func readCBORArrayHeader(from buf: inout ByteBuffer) throws -> Int {

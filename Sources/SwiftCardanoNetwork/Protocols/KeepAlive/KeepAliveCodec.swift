@@ -49,12 +49,12 @@ public struct KeepAliveCodec: ProtocolCodec, Sendable {
         switch tag {
         case 0:
             guard arrayLen == 2 else { throw KeepAliveError.unexpectedArrayLength(arrayLen) }
-            let cookie = UInt16(try CBORLite.readUInt(from: &buffer))
+            let cookie = try CBORLite.readUInt(as: UInt16.self, from: &buffer)
             return .keepAlive(cookie: cookie)
 
         case 1:
             guard arrayLen == 2 else { throw KeepAliveError.unexpectedArrayLength(arrayLen) }
-            let cookie = UInt16(try CBORLite.readUInt(from: &buffer))
+            let cookie = try CBORLite.readUInt(as: UInt16.self, from: &buffer)
             return .keepAliveResponse(cookie: cookie)
 
         case 2:

@@ -210,7 +210,7 @@ public struct LocalStateQueryCodec: ProtocolCodec, Sendable {
         _ = try CBORLite.readUInt(from: &buf)  // ShelleyQuery type (0)
         let innerLen = try CBORLite.readArrayHeader(from: &buf)
         guard innerLen == 2 else { throw LocalStateQueryError.unexpectedArrayLength(innerLen) }
-        let era = UInt16(try CBORLite.readUInt(from: &buf))
+        let era = try CBORLite.readUInt(as: UInt16.self, from: &buf)
         let bytes = try CBORLite.readValueBuffer(from: &buf)
         return (era, bytes)
     }
