@@ -19,7 +19,7 @@ Use ``OutboundGovernor`` when you need:
 
 - **Multi-peer policy.** "Connect to 50, keep 10 hot." The governor tracks every peer's promotion tier (cold / warm / hot / banned) and applies the limits in ``PromotionConfig`` on each housekeeping tick.
 - **Peer discovery via §3.11.** ``DiscoveryBehavior`` drives `MsgShareRequest` against eligible peers, drains responses into a shared pool, and exposes the pool via ``OutboundGovernor/discoveredPeers()`` so your application can connect to the next batch.
-- **Reputation-driven banning.** Peers that commit a wire violation, exceed `errorCount`, or are explicitly banned are removed from cold/warm/hot and never re-promoted on rediscovery.
+- **Reputation-driven banning.** Peers that commit a wire violation, exceed `errorCount`, or are explicitly banned are disconnected at once, removed from cold/warm/hot and never re-promoted on rediscovery.
 - **Pluggable I/O for testing.** The ``Interface`` protocol decouples policy logic from sockets — production uses ``NIOInterface``, tests can use the in-memory `EmulatedInterface`.
 
 Stick with ``CardanoNode`` when:
@@ -128,15 +128,25 @@ PromotionConfig(
     maxPeers:      100,   // cold + warm + hot
     maxWarmPeers:  50,
     maxHotPeers:   10,
-    maxErrorCount: 1      // ban when state.errorCount > limit
+    maxErrorCount: 1,     // ban when state.errorCount > limit
+    retryDelay:    .seconds(5),    // doubles with each failure in a row
+    maxRetryDelay: .seconds(160)
 )
 ```
+
+A peer whose connection fails gives up its warm or hot slot and is tried again after the retry delay. Failed dials, lost connections and timeouts never lead to a ban, because they also happen to good peers and when your own network is down. `errorCount` rises when a peer starts a mini-protocol although it was told that the connection is initiator-only; the next answered keep-alive sets it back to 0.
 
 Per the spec §3.11.5 and pallas's choice, `maxErrorCount` is intentionally *strictly greater than*. A peer at the limit is not yet banned; one tick over and it is.
 
 ### Discovery aggressiveness
 
-``DiscoveryConfig/highWaterMark`` (default `100`) is both the cap on the discovered pool and the per-request `MsgShareRequest(amount)` ceiling: `amount = highWaterMark - discovered.count`.
+``DiscoveryConfig/highWaterMark`` (default `100`) is both the cap on the discovered pool and the per-request `MsgShareRequest(amount)` ceiling: `amount = highWaterMark - discovered.count`. Set `maxPeersPerRequest` to ask each peer for less. While the pool is full, no peer is asked for more: take addresses out with ``OutboundGovernor/drainDiscoveredPeers(_:)``.
+
+A reply with more addresses than were asked for is a violation, and none of them is stored.
+
+### Time limits
+
+``GovernorTimeouts`` sets how long a peer may take to answer the handshake (10 s), a keep-alive (60 s) or a share request (60 s). The limits are checked on each ``OutboundGovernor/housekeeping()`` call. ``NIOInterfaceLimits`` sets the limits for dials and writes; ``NIOInterface`` applies these itself.
 
 ### Handshake parameters
 
@@ -147,9 +157,13 @@ HandshakeBehaviorConfig(
     networkMagic:    764_824_073,
     ntnVersions:     NodeToNodeVersion.supported,  // [15, 14]
     peerSharingFlag: 1,    // 0 = PeerSharingDisabled, 1 = PeerSharingEnabled (§3.11.5)
-    initiatorOnly:   false
+    initiatorOnly:   true
 )
 ```
+
+With `initiatorOnly: true` (the default) peer sharing is advertised as disabled. A node may then answer that it does not share peers on this connection, and it may not send share requests to you. Set `initiatorOnly: false` to use peer sharing in both directions. The node may then also start its own KeepAlive or ChainSync on the connection. The library has no responder for these, so the governor closes such a connection and tries the peer again later, without a ban.
+
+A peer that accepts a version that was not proposed, or that returns another network magic, is banned.
 
 ## What the governor does *not* do
 
@@ -170,7 +184,7 @@ Sub-behaviours fire counters and gauges via ``CardanoMetrics``:
 |---|---|---|---|
 | `cardano_network_governor_peers_promoted_total` | counter | `transition: cold_to_warm \| warm_to_hot` | promotions across the lifetime |
 | `cardano_network_governor_peers_banned_total` | counter | `reason: violation \| error_threshold \| manual` | bans |
-| `cardano_network_governor_peers_demoted_total` | counter | — | manual `demotePeer` calls |
+| `cardano_network_governor_peers_demoted_total` | counter | — | demotions, by `demotePeer` or after a failed connection |
 | `cardano_network_governor_connection_attempts_total` | counter | — | TCP dial commands emitted |
 | `cardano_network_peer_sharing_responder_requests_total` | counter | — | inbound `MsgShareRequest` events |
 | `cardano_network_governor_peers_cold/warm/hot/banned` | gauge | — | live tier sizes |
@@ -192,6 +206,10 @@ The gauges are pushed on every membership change; counters are incremented on ea
 - ``ConnectionState``
 - ``PromotionTag``
 - ``PeerVisitor``
+- ``PeerTimeoutError``
+- ``PeerViolationError``
+- ``UnsupportedPeerProtocolError``
+- ``GovernorTimeouts``
 
 ### Sub-behaviours
 
@@ -204,6 +222,7 @@ The gauges are pushed on every membership change; counters are incremented on ea
 - ``HandshakeBehavior``
 - ``HandshakeBehaviorConfig``
 - ``HandshakeRefusedError``
+- ``HandshakeMismatchError``
 - ``KeepAliveBehavior``
 - ``PeerSharingResponderBehavior``
 
@@ -214,6 +233,7 @@ The gauges are pushed on every membership change; counters are incremented on ea
 - ``InterfaceEvent``
 - ``NIOInterface``
 - ``NIOInterfaceError``
+- ``NIOInterfaceLimits``
 
 ### Wire-message routing
 

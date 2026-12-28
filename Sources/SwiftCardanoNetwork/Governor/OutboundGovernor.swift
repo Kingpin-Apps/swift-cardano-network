@@ -1,4 +1,5 @@
 import Foundation
+import Logging
 
 /// Multi-peer outbound governor.
 ///
@@ -52,6 +53,11 @@ import Foundation
 ///   `state.inboundPeerSharingRequest` instead of being applied to the
 ///   shared `PeerSharingState` machine so it cannot collide with our own
 ///   outbound requests.
+/// - Every decision, including the state change of an outgoing message, is made
+///   before the first suspension. Overlapping calls therefore never see a
+///   half-applied pass, and a housekeeping call needs no lock.
+/// - Commands wait in one queue per peer. Each carries the number of the
+///   connection it was made for and is dropped if that connection is gone.
 public actor OutboundGovernor {
 
     // MARK: - State
@@ -68,6 +74,26 @@ public actor OutboundGovernor {
     private var connectionBehavior:   ConnectionBehavior
 
     private var outboundQueue = OutboundQueue()
+
+    /// A command together with the connection it was made for.
+    private struct QueuedCommand {
+        let command: InterfaceCommand
+        let connectionID: UInt64
+    }
+
+    /// Commands that are decided but not yet given to the interface.
+    private var commandQueues: [PeerID: [QueuedCommand]] = [:]
+    /// Peers whose queue is being emptied by some call.
+    private var delivering: Set<PeerID> = []
+    /// Excluded peers whose last connection has not been reported as closed.
+    /// Events for them belong to that old connection.
+    private var closing: Set<PeerID> = []
+    private var lastConnectionID: UInt64 = 0
+
+    private let timeouts: GovernorTimeouts
+    private let now: @Sendable () -> ContinuousClock.Instant
+    private let logger = LoggerFactory.logger(subsystem: "governor")
+
     private let eventsContinuation: AsyncStream<GovernorEvent>.Continuation
 
     /// Public stream of governor events. Consume from a single task — the
@@ -82,9 +108,31 @@ public actor OutboundGovernor {
         interface: any Interface,
         handshakeConfig: HandshakeBehaviorConfig,
         discoveryConfig: DiscoveryConfig = .init(),
-        promotionConfig: PromotionConfig = .init()
+        promotionConfig: PromotionConfig = .init(),
+        timeouts: GovernorTimeouts = .init()
+    ) {
+        self.init(
+            interface: interface,
+            handshakeConfig: handshakeConfig,
+            discoveryConfig: discoveryConfig,
+            promotionConfig: promotionConfig,
+            timeouts: timeouts,
+            now: { ContinuousClock.now }
+        )
+    }
+
+    /// `now` lets tests move the time forward without waiting.
+    init(
+        interface: any Interface,
+        handshakeConfig: HandshakeBehaviorConfig,
+        discoveryConfig: DiscoveryConfig = .init(),
+        promotionConfig: PromotionConfig = .init(),
+        timeouts: GovernorTimeouts = .init(),
+        now: @escaping @Sendable () -> ContinuousClock.Instant
     ) {
         self.interface = interface
+        self.timeouts = timeouts
+        self.now = now
         self.handshakeBehavior    = HandshakeBehavior(config: handshakeConfig)
         self.keepAliveBehavior    = KeepAliveBehavior()
         self.peerSharingResponder = PeerSharingResponderBehavior()
@@ -125,10 +173,13 @@ public actor OutboundGovernor {
 
     /// Register a peer with the governor. If unknown, it enters the
     /// registry as `.cold/.new` and `PromotionBehavior` may promote it on
-    /// the next housekeeping tick. If banned, it stays banned.
+    /// the next housekeeping tick. If banned, it stays banned. A peer that is
+    /// already registered keeps its tier, state and connection.
     public func includePeer(_ pid: PeerID) async {
         if peers[pid] == nil {
-            peers[pid] = PeerState()
+            var state = PeerState()
+            state.awaitingClose = closing.contains(pid)
+            peers[pid] = state
         }
         runVisitorsForPeer(pid) { v, state, queue in
             v.discovered(pid, &state, &queue)
@@ -136,20 +187,26 @@ public actor OutboundGovernor {
         await flushOutbound()
     }
 
-    /// Remove a peer from the registry. Issues a disconnect if currently
-    /// connected. The peer's `errorCount` is dropped; subsequent
-    /// `includePeer` will start fresh.
+    /// Remove a peer from the registry and free its slot. Ends its connection,
+    /// also one that is still being dialled. The peer's `errorCount` is
+    /// dropped; a subsequent `includePeer` will start fresh. A ban is kept.
     public func excludePeer(_ pid: PeerID) async {
-        if peers[pid] != nil {
-            await interface.dispatch(.disconnect(pid))
-            peers.removeValue(forKey: pid)
+        guard let state = peers.removeValue(forKey: pid) else { return }
+        promotionBehavior.forget(pid)
+        switch state.connection {
+        case .connecting, .connected, .initialized, .errored:
+            closing.insert(pid)
+        case .new, .disconnected:
+            break
         }
+        outboundQueue.push(.disconnect(pid))
+        await flushOutbound()
     }
 
-    /// Manually ban a peer. The peer will be disconnected and never
-    /// re-promoted on rediscovery.
+    /// Manually ban a peer. The peer is disconnected at once, its messages are
+    /// ignored from now on, and it is never re-promoted on rediscovery.
     public func banPeer(_ pid: PeerID) async {
-        guard var state = peers[pid] else { return }
+        guard var state = peers[pid], state.promotion != .banned else { return }
         promotionBehavior.banPeer(pid, &state)
         peers[pid] = state
         outboundQueue.push(.peerBanned(pid, reason: .manual))
@@ -163,10 +220,15 @@ public actor OutboundGovernor {
         await flushOutbound()
     }
 
-    /// Demote a peer back to cold. No-op if banned.
+    /// Demote a peer back to cold and disconnect it. It is not promoted again
+    /// before `PromotionConfig.retryDelay` has passed, so that a waiting peer
+    /// can take its slot. No-op if banned.
     public func demotePeer(_ pid: PeerID) async {
-        guard var state = peers[pid] else { return }
+        guard var state = peers[pid], state.promotion != .banned else { return }
         promotionBehavior.demotePeer(pid, &state)
+        // A longer wait after earlier failures is kept.
+        let earliest = now() + promotionBehavior.config.retryDelay
+        state.retryAfter = max(earliest, state.retryAfter ?? earliest)
         peers[pid] = state
         runVisitorsForPeer(pid) { v, st, q in v.tagged(pid, &st, &q) }
         await flushOutbound()
@@ -174,18 +236,33 @@ public actor OutboundGovernor {
 
     /// Application's response to a `peersRequested` event. Sends
     /// `MsgSharePeers(peers)` on the responder side of the peer-sharing
-    /// mini-protocol. No-op if the peer is unknown.
+    /// mini-protocol, shortened to the number that the peer asked for. No-op
+    /// if the peer is unknown or banned, or if no reply is due on its current
+    /// connection.
     public func replyPeerShare(_ pid: PeerID, peers: [PeerAddress]) async {
-        guard self.peers[pid] != nil else { return }
-        outboundQueue.push(.send(pid, .peerSharing(.sharePeers(peers))))
+        guard let state = self.peers[pid], state.isServed, state.isInitialized,
+              let amount = state.shareReplyDue else { return }
+        outboundQueue.push(.send(pid, .peerSharing(.sharePeers(Array(peers.prefix(Int(amount)))))))
         await flushOutbound()
     }
 
     /// Run a single housekeeping pass over every tracked peer. The
     /// application is expected to call this periodically — there is no
     /// internal timer.
+    ///
+    /// Peers that did not answer within `GovernorTimeouts` are dropped here.
+    /// Peers with fewer failures come first, so they get free slots before a
+    /// peer that keeps failing. Overlapping calls are safe.
     public func housekeeping() async {
+        let time = now()
         for pid in peers.keys {
+            if let retryAfter = peers[pid]?.retryAfter, retryAfter <= time {
+                peers[pid]?.retryAfter = nil
+            }
+            dropIfSilent(pid, at: time)
+        }
+        let order = peers.sorted { $0.value.failureCount < $1.value.failureCount }.map(\.key)
+        for pid in order {
             runVisitorsForPeer(pid) { v, state, queue in
                 v.housekeeping(pid, &state, &queue)
             }
@@ -210,6 +287,46 @@ public actor OutboundGovernor {
     /// about via `MsgSharePeers` and not yet drained for connection.
     public func discoveredPeers() -> Set<PeerID> {
         discoveryBehavior.discovered
+    }
+
+    /// Remove up to `count` peers from the discovery pool and return them.
+    /// This makes room, so that further peers are asked for addresses.
+    public func drainDiscoveredPeers(_ count: Int) -> Set<PeerID> {
+        discoveryBehavior.drainNewPeers(count)
+    }
+
+    // MARK: - Failures
+
+    /// Give up the peer's warm or hot slot after a failed connection and hold
+    /// the peer back for a time that grows with each failure.
+    private func recordFailure(_ state: inout PeerState, of pid: PeerID) {
+        guard state.promotion != .banned else { return }
+        if state.failureCount < .max { state.failureCount += 1 }
+        promotionBehavior.demotePeer(pid, &state)
+        state.retryAfter = now()
+            + promotionBehavior.config.retryDelay(afterFailures: state.failureCount)
+    }
+
+    /// Mark the connection as failed if an answer is overdue. The connection
+    /// behavior then disconnects it in the same housekeeping pass.
+    private func dropIfSilent(_ pid: PeerID, at time: ContinuousClock.Instant) {
+        guard var state = peers[pid], state.isServed else { return }
+        let waits: [(PeerTimeoutError.Wait, ContinuousClock.Instant?, Duration)] = [
+            (.handshake, state.handshakeSentAt, timeouts.handshake),
+            (.keepAlive, state.keepAliveSentAt, timeouts.keepAliveReply),
+            (.peerSharing, state.peerSharingSentAt, timeouts.peerSharingReply),
+        ]
+        guard let overdue = waits.first(where: { _, sentAt, limit in
+            sentAt.map { time - $0 > limit } ?? false
+        }) else { return }
+
+        logger.warning(
+            "peer did not answer in time",
+            metadata: ["peer": "\(pid)", "protocol": "\(overdue.0.rawValue)"]
+        )
+        state.connection = .errored(PeerTimeoutError(overdue.0))
+        recordFailure(&state, of: pid)
+        peers[pid] = state
     }
 
     // MARK: - Visitor invocation
@@ -255,40 +372,120 @@ public actor OutboundGovernor {
     private func handleInterfaceEvent(_ event: InterfaceEvent) async {
         switch event {
         case .connected(let pid):
-            guard var state = peers[pid] else { return }
-            state.connection = .connected
-            peers[pid] = state
-            runVisitorsForPeer(pid) { v, s, q in v.connected(pid, &s, &q) }
+            handleConnected(pid)
 
         case .initialized(let pid, let neg):
             // Defensive: if the interface auto-handshakes (it shouldn't), let
-            // the governor reflect that.
-            guard var state = peers[pid] else { return }
-            state.connection = .initialized
+            // the governor reflect that, after the same checks.
+            guard var state = peers[pid], !closing.contains(pid) else {
+                handleConnected(pid)
+                break
+            }
+            guard ConnectionBehavior.isOpening(state) else { break }
+            state.connection = .connected
             state.negotiatedVersion = neg
             state.handshake = .accepted
+            state.handshakeSentAt = nil
             peers[pid] = state
+            runInboundVisitors(pid)
 
         case .messageReceived(let pid, let msg):
+            // Messages can still arrive after a ban, a demotion or an error.
+            guard peers[pid]?.isServed == true else { break }
             applyInbound(pid, msg)
-            runVisitorsForPeer(pid) { v, s, q in v.inboundMessage(pid, &s, &q) }
+            runInboundVisitors(pid)
 
         case .errored(let pid, let err):
-            guard var state = peers[pid] else { return }
-            state.connection = .errored(err)
-            peers[pid] = state
-            runVisitorsForPeer(pid) { v, s, q in v.errored(pid, &s, &q) }
+            handleErrored(pid, err)
 
         case .disconnected(let pid):
-            guard var state = peers[pid] else { return }
-            state.connection = .disconnected
-            state.resetForReconnect()
-            peers[pid] = state
-            runVisitorsForPeer(pid) { v, s, q in v.disconnected(pid, &s, &q) }
-            outboundQueue.push(.peerDisconnected(pid, reason: nil))
+            handleDisconnected(pid)
         }
 
         await flushOutbound()
+    }
+
+    private func handleConnected(_ pid: PeerID) {
+        guard var state = peers[pid] else {
+            // Nobody tracks this connection. For a peer in `closing` the
+            // disconnect has already been issued.
+            if !closing.contains(pid) { outboundQueue.push(.disconnect(pid)) }
+            return
+        }
+        guard !state.awaitingClose, case .connecting = state.connection else { return }
+        state.connection = .connected
+        peers[pid] = state
+        runVisitorsForPeer(pid) { v, s, q in v.connected(pid, &s, &q) }
+    }
+
+    private func handleErrored(_ pid: PeerID, _ err: any Error) {
+        // An error of a connection that is already finished changes nothing.
+        guard var state = peers[pid], !state.awaitingClose else { return }
+        switch state.connection {
+        case .connecting, .connected, .initialized: break
+        case .new, .disconnected, .errored: return
+        }
+
+        // Only what the peer's bytes prove counts towards a ban. Resets,
+        // timeouts and failed dials also happen to good peers, for example
+        // when they restart or when our own network is down.
+        if isViolation(err) {
+            state.violation = true
+        } else if err is UnsupportedPeerProtocolError, handshakeBehavior.config.initiatorOnly {
+            // On a two-way connection the peer is not at fault: we offered it
+            // without having every responder.
+            if state.errorCount < .max { state.errorCount += 1 }
+        }
+        state.connection = .errored(err)
+        peers[pid] = state
+        runVisitorsForPeer(pid) { v, s, q in v.errored(pid, &s, &q) }
+        recordFailureIfErrored(pid)
+    }
+
+    private func isViolation(_ err: any Error) -> Bool {
+        // A segment that is cut short means the connection was lost.
+        if case MuxError.incompleteFrame = err { return false }
+        return err is PeerViolationError || err is MuxError || err is CBORError
+    }
+
+    private func handleDisconnected(_ pid: PeerID) {
+        let wasExcluded = closing.remove(pid) != nil
+        guard var state = peers[pid] else { return }
+        if wasExcluded {
+            // The old connection of a peer that was included again.
+            state.awaitingClose = false
+            peers[pid] = state
+            return
+        }
+
+        var reason: String?
+        switch state.connection {
+        case .new, .disconnected:
+            return
+        case .errored(let err):
+            reason = "\(err)"
+        case .connecting, .connected, .initialized:
+            // The peer hung up before it was of any use.
+            if !state.awaitingClose, !state.hasAnsweredKeepAlive {
+                recordFailure(&state, of: pid)
+            }
+        }
+        state.connection = .disconnected
+        state.resetForReconnect()
+        peers[pid] = state
+        runVisitorsForPeer(pid) { v, s, q in v.disconnected(pid, &s, &q) }
+        outboundQueue.push(.peerDisconnected(pid, reason: reason))
+    }
+
+    private func runInboundVisitors(_ pid: PeerID) {
+        runVisitorsForPeer(pid) { v, s, q in v.inboundMessage(pid, &s, &q) }
+        recordFailureIfErrored(pid)
+    }
+
+    private func recordFailureIfErrored(_ pid: PeerID) {
+        guard var state = peers[pid], case .errored = state.connection else { return }
+        recordFailure(&state, of: pid)
+        peers[pid] = state
     }
 
     // MARK: - Apply layer (inbound)
@@ -328,6 +525,7 @@ public actor OutboundGovernor {
         }
         do {
             state.handshake = try state.handshake.afterReceive(m)
+            state.handshakeSentAt = nil
             if case .acceptVersion(let v, let vd) = m {
                 state.negotiatedVersion = NegotiatedVersion(version: v, versionData: vd)
             }
@@ -345,6 +543,11 @@ public actor OutboundGovernor {
                         state.violation = true
                     } else {
                         state.keepAliveCookieInFlight = nil
+                        state.keepAliveSentAt = nil
+                        // Good service clears the record of earlier failures.
+                        state.hasAnsweredKeepAlive = true
+                        state.errorCount = 0
+                        state.failureCount = 0
                     }
                 }
             }
@@ -357,92 +560,183 @@ public actor OutboundGovernor {
         switch m {
         case .shareRequest(let amount):
             // Responder side: the remote is asking us. Stash the amount; do
-            // NOT advance our local (initiator) state machine.
+            // NOT advance our local (initiator) state machine. The peer may
+            // only ask if we offered it, and must wait for each reply.
+            guard handshakeBehavior.config.offersPeerSharing,
+                  state.isInitialized,
+                  !state.peerEndedSharing,
+                  state.shareReplyDue == nil else {
+                state.violation = true
+                return
+            }
+            state.shareReplyDue = amount
             state.inboundPeerSharingRequest = amount
         case .sharePeers(let peers):
             do {
                 state.peerSharing = try state.peerSharing.afterReceive(m)
+                let requested = state.peerSharingRequested
+                state.peerSharingRequested = nil
+                state.peerSharingSentAt = nil
+                guard let requested, peers.count <= Int(requested) else {
+                    state.violation = true
+                    return
+                }
                 state.peerSharingResponse = peers
             } catch {
                 state.violation = true
             }
         case .done:
-            do {
-                state.peerSharing = try state.peerSharing.afterReceive(m)
-            } catch {
+            // Only the side that asks may end the protocol, so this is about
+            // the peer's requests. It may end them once, and not while a reply
+            // is due.
+            guard handshakeBehavior.config.offersPeerSharing,
+                  state.isInitialized,
+                  !state.peerEndedSharing,
+                  state.shareReplyDue == nil else {
                 state.violation = true
+                return
             }
+            state.peerEndedSharing = true
         }
     }
 
     // MARK: - Apply layer (outbound)
 
-    /// Advance the appropriate state machine for an outbound message.
-    /// Called by `flushOutbound` before dispatching each `.send` command.
-    private func applyOutbound(_ pid: PeerID, _ message: AnyMiniProtocolMessage) {
-        guard var state = peers[pid] else { return }
+    /// Advance the appropriate state machine for an outbound message. Returns
+    /// `false` if the message is not legal now; it must then not be sent. That
+    /// is a fault on our side and never counts against the peer.
+    private func applyOutbound(_ pid: PeerID, _ message: AnyMiniProtocolMessage) -> Bool {
+        guard var state = peers[pid], state.isServed else { return false }
 
-        switch message {
-        case .handshake(let m):
-            do { state.handshake = try state.handshake.afterSend(m) }
-            catch { state.violation = true }
+        do {
+            switch message {
+            case .handshake(let m):
+                state.handshake = try state.handshake.afterSend(m)
+                state.handshakeSentAt = now()
 
-        case .keepAlive(let m):
-            do { state.keepAlive = try state.keepAlive.afterSend(m) }
-            catch { state.violation = true }
+            case .keepAlive(let m):
+                state.keepAlive = try state.keepAlive.afterSend(m)
+                if case .keepAlive = m { state.keepAliveSentAt = now() }
 
-        case .peerSharing(let m):
-            switch m {
-            case .sharePeers:
-                // Responder reply — we're answering a remote request, so
-                // we do NOT advance our own initiator state machine.
-                break
-            default:
-                do { state.peerSharing = try state.peerSharing.afterSend(m) }
-                catch { state.violation = true }
+            case .peerSharing(let m):
+                switch m {
+                case .sharePeers:
+                    // Responder reply — we're answering a remote request, so
+                    // we do NOT advance our own initiator state machine. The
+                    // peer may send its next request now.
+                    state.shareReplyDue = nil
+                case .shareRequest(let amount):
+                    state.peerSharing = try state.peerSharing.afterSend(m)
+                    state.peerSharingRequested = amount
+                    state.peerSharingSentAt = now()
+                case .done:
+                    state.peerSharing = try state.peerSharing.afterSend(m)
+                }
+
+            case .chainSync(let m):
+                state.chainSync = try state.chainSync.afterSend(m)
+
+            case .blockFetch(let m):
+                state.blockFetch = try state.blockFetch.afterSend(m)
+
+            case .txSubmission2(let m):
+                state.txSubmission = try state.txSubmission.afterSend(m)
             }
-
-        case .chainSync(let m):
-            do { state.chainSync = try state.chainSync.afterSend(m) }
-            catch { state.violation = true }
-
-        case .blockFetch(let m):
-            do { state.blockFetch = try state.blockFetch.afterSend(m) }
-            catch { state.violation = true }
-
-        case .txSubmission2(let m):
-            do { state.txSubmission = try state.txSubmission.afterSend(m) }
-            catch { state.violation = true }
+        } catch {
+            logger.error(
+                "dropping an outbound message that is not legal now",
+                metadata: ["peer": "\(pid)", "error": "\(error)"]
+            )
+            return false
         }
 
         peers[pid] = state
+        return true
     }
 
     // MARK: - Outbound flush
 
-    /// Drain the outbound queue, dispatching commands to the Interface and
-    /// yielding events on the public stream. For each `.send` command we
-    /// `applyOutbound` first so the peer's state machine reflects the
-    /// transmission. Visitors invoked during `applyOutbound`'s
-    /// `outboundMessage` hook may push additional items, so we loop until
-    /// the queue is empty.
+    /// Settle everything the visitors queued, then give the resulting commands
+    /// to the interface.
     private func flushOutbound() async {
+        settleOutbound()
+        for pid in Array(commandQueues.keys) {
+            await deliverCommands(to: pid)
+        }
+    }
+
+    /// Apply every queued item to the peers' state, yield the events, and move
+    /// the commands to the queue of their peer. Does not suspend, so a later
+    /// pass sees, for example, that a request is already outstanding.
+    private func settleOutbound() {
+        // Visitors may queue more items in `outboundMessage`.
         while !outboundQueue.isEmpty {
-            let items = outboundQueue.drain()
-            for item in items {
+            for item in outboundQueue.drain() {
                 switch item {
-                case .command(let cmd):
-                    if case .send(let pid, let msg) = cmd {
-                        applyOutbound(pid, msg)
-                        runVisitorsForPeer(pid) { v, s, q in
-                            v.outboundMessage(pid, &s, &q)
-                        }
-                    }
-                    await interface.dispatch(cmd)
                 case .event(let event):
                     eventsContinuation.yield(event)
+                case .command(let command):
+                    settle(command)
                 }
             }
+        }
+    }
+
+    private func settle(_ command: InterfaceCommand) {
+        let pid: PeerID
+        switch command {
+        case .connect(let peer):
+            pid = peer
+            lastConnectionID += 1
+            peers[pid]?.connectionID = lastConnectionID
+
+        case .send(let peer, let message):
+            pid = peer
+            guard applyOutbound(pid, message) else { return }
+            runVisitorsForPeer(pid) { v, s, q in v.outboundMessage(pid, &s, &q) }
+
+        case .disconnect(let peer):
+            pid = peer
+            switch peers[pid]?.connection {
+            case .connecting, .connected, .initialized, .errored:
+                peers[pid]?.awaitingClose = true
+            case .new, .disconnected, nil:
+                break
+            }
+        }
+        commandQueues[pid, default: []].append(
+            QueuedCommand(command: command, connectionID: peers[pid]?.connectionID ?? 0)
+        )
+    }
+
+    /// Give a peer's commands to the interface, in order. Only one call does
+    /// this at a time; others leave their commands to it.
+    private func deliverCommands(to pid: PeerID) async {
+        guard delivering.insert(pid).inserted else { return }
+        defer { delivering.remove(pid) }
+
+        while var queue = commandQueues[pid], !queue.isEmpty {
+            let next = queue.removeFirst()
+            commandQueues[pid] = queue.isEmpty ? nil : queue
+
+            // The state may have changed while the command waited.
+            let state = peers[pid]
+            let isCurrent = state?.connectionID == next.connectionID
+            switch next.command {
+            case .send:
+                guard isCurrent, state?.isServed == true else { continue }
+            case .connect:
+                guard isCurrent, state?.awaitingClose == false else {
+                    // Excluded, demoted or banned before the dial started. The
+                    // interface will not report an end for it, so do it here.
+                    handleDisconnected(pid)
+                    settleOutbound()
+                    continue
+                }
+            case .disconnect:
+                break
+            }
+            await interface.dispatch(next.command)
         }
     }
 }

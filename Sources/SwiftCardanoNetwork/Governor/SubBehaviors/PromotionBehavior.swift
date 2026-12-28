@@ -9,17 +9,37 @@ public struct PromotionConfig: Sendable {
     /// Threshold above which `errorCount` triggers a ban — banning fires
     /// when `state.errorCount > maxErrorCount` (strictly greater than).
     public var maxErrorCount: UInt32
+    /// Wait before a peer is tried again after a failed connection or a
+    /// demotion. Doubles with each further failure.
+    public var retryDelay: Duration
+    /// Longest wait between two attempts.
+    public var maxRetryDelay: Duration
 
     public init(
         maxPeers: Int = 100,
         maxWarmPeers: Int = 50,
         maxHotPeers: Int = 10,
-        maxErrorCount: UInt32 = 1
+        maxErrorCount: UInt32 = 1,
+        retryDelay: Duration = .seconds(5),
+        maxRetryDelay: Duration = .seconds(160)
     ) {
         self.maxPeers = maxPeers
         self.maxWarmPeers = maxWarmPeers
         self.maxHotPeers = maxHotPeers
         self.maxErrorCount = maxErrorCount
+        self.retryDelay = retryDelay
+        self.maxRetryDelay = maxRetryDelay
+    }
+
+    /// The wait after `failures` failed connections in a row.
+    func retryDelay(afterFailures failures: UInt32) -> Duration {
+        var delay = retryDelay
+        var remaining = failures
+        while remaining > 1, delay > .zero, delay < maxRetryDelay {
+            delay *= 2
+            remaining -= 1
+        }
+        return min(delay, maxRetryDelay)
     }
 }
 
@@ -33,9 +53,12 @@ public struct PromotionConfig: Sendable {
 /// re-evaluates each peer in this order:
 /// 1. If `state.violation` is set → ban
 /// 2. If `state.errorCount > maxErrorCount` → ban
-/// 3. If room in warm and peer is in cold → promote cold→warm
+/// 3. If room in warm, peer is in cold and is not waiting for a retry or for
+///    its old connection to close → promote cold→warm
 /// 4. If room in hot, peer is in warm and `state.isInitialized` → promote
 ///    warm→hot
+///
+/// Rules 1 and 2 are also applied when the connection reports an error.
 ///
 /// Banning is permanent — banned peers are not re-promoted on rediscovery
 /// and `demotePeer` is a no-op once banned.
@@ -75,12 +98,24 @@ public struct PromotionBehavior: PeerVisitor {
     // MARK: - Public mutations
 
     /// Add a newly-discovered peer to the cold set if capacity remains and
-    /// the peer is not banned.
+    /// the peer is not banned. A peer that is already tracked keeps its tier.
     public mutating func onPeerDiscovered(_ pid: PeerID, _ state: inout PeerState) {
-        if bannedPeers.contains(pid) { return }
+        if bannedPeers.contains(pid) {
+            state.promotion = .banned
+            return
+        }
+        if coldPeers.contains(pid) || warmPeers.contains(pid) || hotPeers.contains(pid) { return }
         guard requiredColdPeers > 0 else { return }
         coldPeers.insert(pid)
         state.promotion = .cold
+    }
+
+    /// Stop tracking a peer, which frees its slot. A ban is kept.
+    mutating func forget(_ pid: PeerID) {
+        coldPeers.remove(pid)
+        warmPeers.remove(pid)
+        hotPeers.remove(pid)
+        recordGaugeSnapshot()
     }
 
     /// Ban a peer permanently. Removes from cold/warm/hot.
@@ -143,9 +178,8 @@ public struct PromotionBehavior: PeerVisitor {
         CardanoMetrics.gauge(CardanoMetrics.governorPeersBanned).record(bannedPeers.count)
     }
 
-    /// Single-pass re-categorisation, used by `housekeeping` and
-    /// `inboundMessage`. Mirrors pallas's `categorize_peer`.
-    private mutating func categorizePeer(
+    /// Ban the peer if it broke the protocol or failed too often.
+    private mutating func banIfDue(
         _ pid: PeerID,
         _ state: inout PeerState,
         _ outbound: inout OutboundQueue
@@ -172,9 +206,20 @@ public struct PromotionBehavior: PeerVisitor {
                     dimensions: [(CardanoMetrics.Dimension.reason, "error_threshold")]
                 )
                 .increment()
-            return
         }
-        if requiredWarmPeers > 0, coldPeers.contains(pid) {
+    }
+
+    /// Single-pass re-categorisation, used by `housekeeping` and
+    /// `inboundMessage`. Mirrors pallas's `categorize_peer`.
+    private mutating func categorizePeer(
+        _ pid: PeerID,
+        _ state: inout PeerState,
+        _ outbound: inout OutboundQueue
+    ) {
+        banIfDue(pid, &state, &outbound)
+        guard !bannedPeers.contains(pid) else { return }
+        if requiredWarmPeers > 0, coldPeers.contains(pid),
+           state.retryAfter == nil, !state.awaitingClose {
             promoteColdPeer(pid, &state)
             return
         }
@@ -207,5 +252,13 @@ public struct PromotionBehavior: PeerVisitor {
         _ outbound: inout OutboundQueue
     ) {
         categorizePeer(pid, &state, &outbound)
+    }
+
+    public mutating func errored(
+        _ pid: PeerID,
+        _ state: inout PeerState,
+        _ outbound: inout OutboundQueue
+    ) {
+        banIfDue(pid, &state, &outbound)
     }
 }
