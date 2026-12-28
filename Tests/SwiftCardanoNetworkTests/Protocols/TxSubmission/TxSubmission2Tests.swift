@@ -16,6 +16,14 @@ private func makeTxId(byte: UInt8 = 0xAB) -> TxId {
     Array(repeating: byte, count: 32)
 }
 
+private func makeEraTxId(byte: UInt8 = 0xAB) -> EraTxId {
+    EraTxId(era: CardanoEraIndex.conway, id: makeTxId(byte: byte))
+}
+
+private func makeTx(_ body: ByteBuffer = makeTxBody()) -> EraTx {
+    EraTx(era: CardanoEraIndex.conway, rawCBOR: body)
+}
+
 private func makeTxBody(bytes: [UInt8] = [0x01, 0x02, 0x03, 0x04]) -> ByteBuffer {
     var buf = alloc.buffer(capacity: bytes.count)
     buf.writeBytes(bytes)
@@ -25,6 +33,22 @@ private func makeTxBody(bytes: [UInt8] = [0x01, 0x02, 0x03, 0x04]) -> ByteBuffer
 // MARK: - TxSubmission2State
 
 @Suite("TxSubmission2State") struct TxSubmission2StateTests {
+
+    @Test func clientSpeaksFirst() throws {
+        #expect(TxSubmission2State.initial.agency == .client)
+        #expect(try TxSubmission2State.initial.afterSend(.initialize) == .idle)
+        #expect(throws: ProtocolError.self) {
+            try TxSubmission2State.initial.afterReceive(
+                .requestTxIds(blocking: true, ackCount: 0, reqCount: 1))
+        }
+    }
+
+    @Test func clientEndsInBlockingState() throws {
+        #expect(try TxSubmission2State.txIdsBlocking.afterSend(.done) == .done)
+        #expect(throws: ProtocolError.self) {
+            try TxSubmission2State.txIdsNonBlocking.afterSend(.done)
+        }
+    }
 
     @Test func agencyRules() {
         #expect(TxSubmission2State.idle.agency             == .server)
@@ -51,7 +75,7 @@ private func makeTxBody(bytes: [UInt8] = [0x01, 0x02, 0x03, 0x04]) -> ByteBuffer
     }
 
     @Test func idleRequestTxsToTxs() throws {
-        let next = try TxSubmission2State.idle.afterReceive(.requestTxs([makeTxId()]))
+        let next = try TxSubmission2State.idle.afterReceive(.requestTxs([makeEraTxId()]))
         #expect(next == .txs)
     }
 
@@ -93,13 +117,13 @@ private func makeTxBody(bytes: [UInt8] = [0x01, 0x02, 0x03, 0x04]) -> ByteBuffer
     }
 
     @Test func txIdsNonBlockingReplyTxIdsToIdle() throws {
-        let entries = [TxIdWithSize(id: makeTxId(), size: 256)]
+        let entries = [TxIdWithSize(id: makeTxId(), era: CardanoEraIndex.conway, size: 256)]
         let next = try TxSubmission2State.txIdsNonBlocking.afterSend(.replyTxIds(entries))
         #expect(next == .idle)
     }
 
     @Test func txsReplyTxsToIdle() throws {
-        let next = try TxSubmission2State.txs.afterSend(.replyTxs([makeTxBody()]))
+        let next = try TxSubmission2State.txs.afterSend(.replyTxs([makeTx()]))
         #expect(next == .idle)
     }
 
@@ -132,15 +156,15 @@ private func makeTxBody(bytes: [UInt8] = [0x01, 0x02, 0x03, 0x04]) -> ByteBuffer
         var state: TxSubmission2State = .idle
         state = try state.afterReceive(.requestTxIds(blocking: true, ackCount: 0, reqCount: 5))
         #expect(state == .txIdsBlocking)
-        state = try state.afterSend(.replyTxIds([TxIdWithSize(id: makeTxId(), size: 512)]))
+        state = try state.afterSend(.replyTxIds([TxIdWithSize(id: makeTxId(), era: CardanoEraIndex.conway, size: 512)]))
         #expect(state == .idle)
     }
 
     @Test func fullTxBodyCycle() throws {
         var state: TxSubmission2State = .idle
-        state = try state.afterReceive(.requestTxs([makeTxId()]))
+        state = try state.afterReceive(.requestTxs([makeEraTxId()]))
         #expect(state == .txs)
-        state = try state.afterSend(.replyTxs([makeTxBody()]))
+        state = try state.afterSend(.replyTxs([makeTx()]))
         #expect(state == .idle)
     }
 
@@ -151,8 +175,8 @@ private func makeTxBody(bytes: [UInt8] = [0x01, 0x02, 0x03, 0x04]) -> ByteBuffer
         state = try state.afterSend(.replyTxIds([]))
         #expect(state == .idle)
         // Round 2: bodies
-        state = try state.afterReceive(.requestTxs([makeTxId()]))
-        state = try state.afterSend(.replyTxs([makeTxBody()]))
+        state = try state.afterReceive(.requestTxs([makeEraTxId()]))
+        state = try state.afterSend(.replyTxs([makeTx()]))
         #expect(state == .idle)
         // Done
         state = try state.afterReceive(.done)
@@ -197,14 +221,14 @@ private func makeTxBody(bytes: [UInt8] = [0x01, 0x02, 0x03, 0x04]) -> ByteBuffer
     }
 
     @Test func requestTxsRoundTrip() throws {
-        let ids = [makeTxId(byte: 0x11), makeTxId(byte: 0x22)]
+        let ids = [makeEraTxId(byte: 0x11), makeEraTxId(byte: 0x22)]
         let decoded = try roundTrip(.requestTxs(ids))
         guard case .requestTxs(let result) = decoded else {
             Issue.record("Expected .requestTxs"); return
         }
         #expect(result.count == 2)
-        #expect(result[0] == makeTxId(byte: 0x11))
-        #expect(result[1] == makeTxId(byte: 0x22))
+        #expect(result[0] == makeEraTxId(byte: 0x11))
+        #expect(result[1] == makeEraTxId(byte: 0x22))
     }
 
     @Test func requestTxsEmptyRoundTrip() throws {
@@ -234,8 +258,8 @@ private func makeTxBody(bytes: [UInt8] = [0x01, 0x02, 0x03, 0x04]) -> ByteBuffer
 
     @Test func replyTxIdsWithEntriesRoundTrip() throws {
         let entries = [
-            TxIdWithSize(id: makeTxId(byte: 0xAA), size: 256),
-            TxIdWithSize(id: makeTxId(byte: 0xBB), size: 512),
+            TxIdWithSize(id: makeTxId(byte: 0xAA), era: CardanoEraIndex.conway, size: 256),
+            TxIdWithSize(id: makeTxId(byte: 0xBB), era: CardanoEraIndex.conway, size: 512),
         ]
         let decoded = try roundTrip(.replyTxIds(entries))
         guard case .replyTxIds(let result) = decoded else {
@@ -249,7 +273,7 @@ private func makeTxBody(bytes: [UInt8] = [0x01, 0x02, 0x03, 0x04]) -> ByteBuffer
     }
 
     @Test func replyTxIdsLargeSizeRoundTrip() throws {
-        let entries = [TxIdWithSize(id: makeTxId(), size: UInt32.max)]
+        let entries = [TxIdWithSize(id: makeTxId(), era: CardanoEraIndex.conway, size: UInt32.max)]
         let decoded = try roundTrip(.replyTxIds(entries))
         guard case .replyTxIds(let result) = decoded else {
             Issue.record("Expected .replyTxIds"); return
@@ -270,17 +294,77 @@ private func makeTxBody(bytes: [UInt8] = [0x01, 0x02, 0x03, 0x04]) -> ByteBuffer
             makeTxBody(bytes: [0xCA, 0xFE]),
             makeTxBody(bytes: [0xBA, 0xBE, 0xDE, 0xAD]),
         ]
-        let decoded = try roundTrip(.replyTxs(bodies))
+        let decoded = try roundTrip(.replyTxs(bodies.map(makeTx)))
         guard case .replyTxs(let result) = decoded else {
             Issue.record("Expected .replyTxs"); return
         }
         #expect(result.count == 2)
-        #expect(result[0].readableBytes == 2)
-        #expect(result[1].readableBytes == 4)
-        var copy0 = result[0]
+        #expect(result[0].rawCBOR.readableBytes == 2)
+        #expect(result[1].rawCBOR.readableBytes == 4)
+        var copy0 = result[0].rawCBOR
         #expect(copy0.readBytes(length: 2) == [0xCA, 0xFE])
-        var copy1 = result[1]
+        var copy1 = result[1].rawCBOR
         #expect(copy1.readBytes(length: 4) == [0xBA, 0xBE, 0xDE, 0xAD])
+    }
+
+    // MARK: Fixed bytes
+
+    private static let idHex = String(repeating: "ab", count: 32)
+
+    /// Each message, its bytes, and the same message with lists of definite length.
+    private static let vectors: [(message: TxSubmission2Message, hex: String, definite: String?)] = [
+        (.initialize, "8106", nil),
+        (.done, "8104", nil),
+        (.requestTxIds(blocking: true, ackCount: 0, reqCount: 1), "8400f50001", nil),
+        (.replyTxIds([TxIdWithSize(id: makeTxId(), era: 6, size: 300)]),
+            "82019f8282065820\(idHex)19012cff", "8201818282065820\(idHex)19012c"),
+        (.replyTxIds([TxIdWithSize(id: makeTxId(), era: 0, size: 300)]),
+            "82019f82820082005820\(idHex)19012cff", nil),
+        (.replyTxIds([]), "82019fff", "820180"),
+        (.requestTxs([makeEraTxId()]), "82029f82065820\(idHex)ff", "82028182065820\(idHex)"),
+        (.requestTxs([]), "82029fff", "820280"),
+        (.replyTxs([makeTx(ByteBuffer(bytes: [0x84, 0xa0, 0xa0, 0xf5, 0xf6]))]),
+            "82039f8206d8184584a0a0f5f6ff", "8203818206d8184584a0a0f5f6"),
+        (.replyTxs([]), "82039fff", "820380"),
+    ]
+
+    @Test("messages have the bytes of the reference, and both list forms are read")
+    func fixedBytes() throws {
+        for (message, hex, definite) in Self.vectors {
+            let encoded = try codec.encode(message, allocator: alloc)
+            #expect(encoded == ByteBuffer(hex: hex))
+            for form in [hex, definite].compactMap({ $0 }) {
+                var buffer = ByteBuffer(hex: form)
+                let decoded = try codec.decode(&buffer)
+                #expect(String(describing: decoded) == String(describing: message))
+                #expect(buffer.readableBytes == 0)
+            }
+        }
+    }
+
+    @Test("counts, ids and transactions of an unknown form are refused", arguments: [
+        // A list of 2^44, a bare id, a short id, a Byron id that names no
+        // transaction, a bare transaction, one with another tag, a Byron one, and
+        // numbers that do not fit.
+        "82029b0000100000000000", "820281 5820\(idHex)", "820281 8206 41ab",
+        "820281 8200 8201 5820\(idHex)", "820381 45 84a0a0f5f6",
+        "820381 8206 d819 45 84a0a0f5f6", "820381 8200 d818 41 00",
+        "8400f51a0001000000", "820181 82 82065820\(idHex) 1b0000000100000000",
+    ])
+    func refused(hex: String) {
+        var buffer = ByteBuffer(hex: hex)
+        #expect(throws: (any Error).self) { try codec.decode(&buffer) }
+    }
+
+    @Test("a Byron transaction or an id of a wrong length is not written")
+    func notWritten() {
+        #expect(throws: TxSubmission2Error.malformedTx(era: 0)) {
+            try codec.encode(
+                .replyTxs([EraTx(era: 0, rawCBOR: ByteBuffer())]), allocator: alloc)
+        }
+        #expect(throws: TxSubmission2Error.malformedTxId) {
+            try codec.encode(.requestTxs([EraTxId(era: 6, id: [1])]), allocator: alloc)
+        }
     }
 
     // MARK: Byte-level checks
@@ -364,13 +448,13 @@ private func makeTxBody(bytes: [UInt8] = [0x01, 0x02, 0x03, 0x04]) -> ByteBuffer
 
 @Suite("TxIdWithSize") struct TxIdWithSizeTests {
     @Test func storesIdAndSize() {
-        let entry = TxIdWithSize(id: makeTxId(byte: 0xFF), size: 1024)
+        let entry = TxIdWithSize(id: makeTxId(byte: 0xFF), era: CardanoEraIndex.conway, size: 1024)
         #expect(entry.id == makeTxId(byte: 0xFF))
         #expect(entry.size == 1024)
     }
 
     @Test func zeroSizeIsValid() {
-        let entry = TxIdWithSize(id: [], size: 0)
+        let entry = TxIdWithSize(id: [], era: CardanoEraIndex.conway, size: 0)
         #expect(entry.id.isEmpty)
         #expect(entry.size == 0)
     }

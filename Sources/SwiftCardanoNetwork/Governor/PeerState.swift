@@ -86,7 +86,7 @@ public struct PeerState: @unchecked Sendable {
         peerSharing:       PeerSharingState = .idle,
         chainSync:         ChainSyncState   = .idle,
         blockFetch:        BlockFetchState  = .idle,
-        txSubmission:      TxSubmission2State = .idle,
+        txSubmission:      TxSubmission2State = .initial,
         violation:         Bool   = false,
         errorCount:        UInt32 = 0,
         lastSeen:          Date?  = nil,
@@ -130,7 +130,7 @@ extension PeerState {
         peerSharing               = .idle
         chainSync                 = .idle
         blockFetch                = .idle
-        txSubmission              = .idle
+        txSubmission              = .initial
         negotiatedVersion         = nil
         peerSharingResponse       = nil
         keepAliveNextCookie       = 0

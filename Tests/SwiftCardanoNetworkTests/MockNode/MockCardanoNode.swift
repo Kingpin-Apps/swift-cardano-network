@@ -118,7 +118,7 @@ enum TxSubmission2MockBehavior: Sendable {
     /// Send one `requestTxIds`, wait for `replyTxIds`, then send `MsgDone`.
     case requestTxIdsAndDone(blocking: Bool, ackCount: UInt16, reqCount: UInt16)
     /// Send one `requestTxs`, wait for `replyTxs`, then send `MsgDone`.
-    case requestTxsAndDone(ids: [TxId])
+    case requestTxsAndDone(ids: [EraTxId])
 }
 
 // MARK: - ChildChannelTracker
@@ -723,6 +723,10 @@ private struct MockServerRunner: Sendable {
     private func handleTxSubmission2() async throws {
         let codec = TxSubmission2Codec()
         var iter = txSubmission2Stream.makeAsyncIterator()
+        // The client has to speak first.
+        guard var first = await iter.next()?.payload,
+            case .initialize = try codec.decode(&first)
+        else { return }
 
         switch config.txSubmission2Behavior {
         case .doneImmediately:

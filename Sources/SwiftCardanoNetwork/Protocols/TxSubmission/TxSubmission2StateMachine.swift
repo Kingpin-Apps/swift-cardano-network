@@ -1,20 +1,29 @@
 /// States of the TxSubmission2 mini-protocol state machine (NtN only).
 ///
-/// Unlike most Ouroboros protocols, TxSubmission2 starts with **server agency**:
+/// The client speaks first, with `initialize`. After that the **server has agency**:
 /// the remote node drives the exchange by requesting transaction IDs and bodies.
 ///
 /// ```
-///                    requestTxIds(blocking:true)  ──► [TxIdsBlocking]
-///                   /                                        │
-/// [Idle] ──────────   requestTxIds(blocking:false) ──► [TxIdsNonBlocking]  ──replyTxIds──► [Idle]
-///   (server)          \                                                                        │
-///                      requestTxs ──► [Txs] ──replyTxs──────────────────────────────────────►│
-///                      done      ──► [Done]
+/// [Init] ──initialize──► [Idle]                                      (client)
+///
+/// [Idle] ──requestTxIds(blocking: true)──►  [TxIdsBlocking]          (server)
+/// [Idle] ──requestTxIds(blocking: false)──► [TxIdsNonBlocking]
+/// [Idle] ──requestTxs──► [Txs]
+///
+/// [TxIdsBlocking]    ──replyTxIds──► [Idle]                          (client)
+/// [TxIdsBlocking]    ──done──►       [Done]
+/// [TxIdsNonBlocking] ──replyTxIds──► [Idle]
+/// [Txs]              ──replyTxs──►   [Idle]
 /// ```
+///
+/// Only the client ends the protocol. A server that sends `done` while it has
+/// agency breaks the rules without doing harm, so that is taken as the end too.
 public enum TxSubmission2State: ProtocolState, Sendable, Equatable {
-    /// Waiting for the node to request IDs, bodies, or signal done. Server has agency.
+    /// Nothing was sent yet; the client must send `initialize`. Client has agency.
+    case initial
+    /// Waiting for the node to request IDs or bodies. Server has agency.
     case idle
-    /// Blocking `requestTxIds` received; client must reply (may wait for new txs). Client has agency.
+    /// Blocking `requestTxIds` received; client must reply (may wait for new txs) or end the protocol. Client has agency.
     case txIdsBlocking
     /// Non-blocking `requestTxIds` received; client must reply immediately. Client has agency.
     case txIdsNonBlocking
@@ -26,7 +35,7 @@ public enum TxSubmission2State: ProtocolState, Sendable, Equatable {
     public var agency: Agency {
         switch self {
         case .idle:                                       return .server
-        case .txIdsBlocking, .txIdsNonBlocking, .txs:   return .client
+        case .initial, .txIdsBlocking, .txIdsNonBlocking, .txs: return .client
         case .done:                                       return .nobody
         }
     }
@@ -61,6 +70,10 @@ extension TxSubmission2State {
             return .idle
         case (.txs, .replyTxs):
             return .idle
+        case (.initial, .initialize):
+            return .idle
+        case (.txIdsBlocking, .done):
+            return .done
         default:
             throw ProtocolError.invalidTransition(
                 protocol: "txSubmission2",

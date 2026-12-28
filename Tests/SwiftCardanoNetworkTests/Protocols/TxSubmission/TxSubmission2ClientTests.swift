@@ -70,8 +70,7 @@ private func makeChannel() async throws -> (NIOAsyncTestingChannel, DemuxHandler
 /// Encode `msg` as a server-side TxSubmission2 SDU and inject it into the channel's
 /// inbound pipeline so that the registered DemuxHandler stream receives it.
 ///
-/// Must be called after the client's `makeDriver()` has run (i.e. after at least two
-/// `await Task.yield()` calls following `Task { try await client.run(...) }`).
+/// Must be called after the client has sent `initialize`.
 private func injectServer(_ msg: TxSubmission2Message, into ch: NIOAsyncTestingChannel)
     async throws
 {
@@ -83,6 +82,12 @@ private func injectServer(_ msg: TxSubmission2Message, into ch: NIOAsyncTestingC
         payload: payload
     )
     try await ch.writeInbound(sdu)
+}
+
+/// Wait for the client's first message.
+private func expectInitialize(_ ch: NIOAsyncTestingChannel) async throws {
+    let sdu = try await ch.waitForOutboundWrite(as: MuxSDU.self)
+    #expect(Array(sdu.payload.readableBytesView) == [0x81, 0x06])
 }
 
 /// Drain any unconsumed outbound MuxSDUs, then finish the channel so NIO's deinit
@@ -98,21 +103,13 @@ private func makeTxId(byte: UInt8 = 0xAB) -> TxId {
 
 // MARK: - TxSubmission2Client
 //
-// TxSubmission2 is **server-initiated**: the remote peer (server) sends the first
-// message. This creates a race when using MockCardanoNode over TCP because the
-// server may send before the client has called `makeDriver()` and registered its
-// inbound stream. The lost SDU would cause `run()` to hang forever.
-//
-// All tests here use NIOAsyncTestingChannel to bypass the race:
+// All tests here use NIOAsyncTestingChannel:
 //   1. Create NIOAsyncTestingChannel + DemuxHandler.
-//   2. Start `client.run()` in a background Task.
-//   3. `await Task.yield()` twice — the cooperative scheduler lets `run()` execute
-//      until its first suspension point (inside `driver.receive()`). By then
-//      `makeDriver()` has already registered the stream.
-//   4. Inject server messages via `injectServer(_:into:)`. AsyncStream's unbounded
-//      buffer means we can inject all messages before the client has consumed any of
-//      them and they will be processed in order.
-//   5. Await the task, then drain + close the channel.
+//   2. Start `client.run()` in a background Task, and wait for its `initialize`.
+//      By then the inbound stream is registered.
+//   3. Inject server messages via `injectServer(_:into:)`. They are queued, so all
+//      can be injected before the client has consumed any of them.
+//   4. Await the task, then drain + close the channel.
 
 @Suite("TxSubmission2Client")
 struct TxSubmission2ClientTests {
@@ -125,8 +122,7 @@ struct TxSubmission2ClientTests {
         let client = TxSubmission2Client(channel: ch, demux: demux)
 
         let runTask = Task { try await client.run(provider: EmptyMempool()) }
-        await Task.yield()
-        await Task.yield()
+        try await expectInitialize(ch)
 
         try await injectServer(.done, into: ch)
         try await runTask.value  // must complete without throwing
@@ -140,8 +136,7 @@ struct TxSubmission2ClientTests {
         let client = TxSubmission2Client(channel: ch, demux: demux)
 
         let runTask = Task { try await client.run(provider: mempool) }
-        await Task.yield()
-        await Task.yield()
+        try await expectInitialize(ch)
 
         try await injectServer(.done, into: ch)
         try await runTask.value
@@ -157,15 +152,14 @@ struct TxSubmission2ClientTests {
     func runRepliesWithTxIds() async throws {
         let (ch, demux) = try await makeChannel()
         let mempool = RecordingMempool()
-        await mempool.setTxIds([TxIdWithSize(id: makeTxId(byte: 0xCC), size: 256)])
+        await mempool.setTxIds([TxIdWithSize(id: makeTxId(byte: 0xCC), era: 6, size: 256)])
         let client = TxSubmission2Client(channel: ch, demux: demux)
 
         let runTask = Task { try await client.run(provider: mempool) }
-        await Task.yield()
-        await Task.yield()
+        try await expectInitialize(ch)
 
         // Buffer both messages; AsyncStream delivers them in order.
-        try await injectServer(.requestTxIds(blocking: false, ackCount: 0, reqCount: 5), into: ch)
+        try await injectServer(.requestTxIds(blocking: true, ackCount: 0, reqCount: 5), into: ch)
         try await injectServer(.done, into: ch)
 
         try await runTask.value
@@ -181,16 +175,15 @@ struct TxSubmission2ClientTests {
         let client = TxSubmission2Client(channel: ch, demux: demux)
 
         let runTask = Task { try await client.run(provider: mempool) }
-        await Task.yield()
-        await Task.yield()
+        try await expectInitialize(ch)
 
-        try await injectServer(.requestTxIds(blocking: true, ackCount: 2, reqCount: 4), into: ch)
+        try await injectServer(.requestTxIds(blocking: true, ackCount: 0, reqCount: 4), into: ch)
         try await injectServer(.done, into: ch)
 
         try await runTask.value
 
         #expect(await mempool.lastBlockingFlag == true)
-        #expect(await mempool.lastAckCount == 2)
+        #expect(await mempool.lastAckCount == 0)
         #expect(await mempool.lastReqCount == 4)
         await cleanUp(ch)
     }
@@ -199,12 +192,14 @@ struct TxSubmission2ClientTests {
     func runForwardsBlockingFalseFlag() async throws {
         let (ch, demux) = try await makeChannel()
         let mempool = RecordingMempool()
+        await mempool.setTxIds([TxIdWithSize(id: makeTxId(byte: 0x01), era: 6, size: 64)])
         let client = TxSubmission2Client(channel: ch, demux: demux)
 
         let runTask = Task { try await client.run(provider: mempool) }
-        await Task.yield()
-        await Task.yield()
+        try await expectInitialize(ch)
 
+        // Only allowed while an id is outstanding.
+        try await injectServer(.requestTxIds(blocking: true, ackCount: 0, reqCount: 1), into: ch)
         try await injectServer(.requestTxIds(blocking: false, ackCount: 0, reqCount: 3), into: ch)
         try await injectServer(.done, into: ch)
 
@@ -217,13 +212,19 @@ struct TxSubmission2ClientTests {
     @Test("run: requestTxIds with empty provider reply is valid")
     func runRepliesEmptyTxIds() async throws {
         let (ch, demux) = try await makeChannel()
+        let mempool = RecordingMempool()
+        await mempool.setTxIds([TxIdWithSize(id: makeTxId(byte: 0x01), era: 6, size: 64)])
         let client = TxSubmission2Client(channel: ch, demux: demux)
 
-        let runTask = Task { try await client.run(provider: EmptyMempool()) }
-        await Task.yield()
-        await Task.yield()
+        let runTask = Task { try await client.run(provider: mempool) }
+        try await expectInitialize(ch)
 
+        try await injectServer(.requestTxIds(blocking: true, ackCount: 0, reqCount: 1), into: ch)
+        _ = try await ch.waitForOutboundWrite(as: MuxSDU.self)
+        await mempool.setTxIds([])
         try await injectServer(.requestTxIds(blocking: false, ackCount: 0, reqCount: 10), into: ch)
+        let reply = try await ch.waitForOutboundWrite(as: MuxSDU.self)
+        #expect(Array(reply.payload.readableBytesView) == [0x82, 0x01, 0x9f, 0xff])
         try await injectServer(.done, into: ch)
 
         try await runTask.value
@@ -236,6 +237,7 @@ struct TxSubmission2ClientTests {
     func runRepliesToRequestTxs() async throws {
         let (ch, demux) = try await makeChannel()
         let mempool = RecordingMempool()
+        await mempool.setTxIds([TxIdWithSize(id: makeTxId(byte: 0x11), era: 6, size: 64)])
         var txBody = alloc.buffer(capacity: 2)
         txBody.writeBytes([0xAB, 0xCD])
         await mempool.setTxBodies([txBody])
@@ -243,10 +245,10 @@ struct TxSubmission2ClientTests {
 
         let txId = makeTxId(byte: 0x11)
         let runTask = Task { try await client.run(provider: mempool) }
-        await Task.yield()
-        await Task.yield()
+        try await expectInitialize(ch)
 
-        try await injectServer(.requestTxs([txId]), into: ch)
+        try await injectServer(.requestTxIds(blocking: true, ackCount: 0, reqCount: 1), into: ch)
+        try await injectServer(.requestTxs([EraTxId(era: 6, id: txId)]), into: ch)
         try await injectServer(.done, into: ch)
 
         try await runTask.value
@@ -261,13 +263,15 @@ struct TxSubmission2ClientTests {
     @Test("run: requestTxs with empty provider body reply is valid")
     func runRepliesToRequestTxsEmpty() async throws {
         let (ch, demux) = try await makeChannel()
+        let mempool = RecordingMempool()
+        await mempool.setTxIds([TxIdWithSize(id: makeTxId(byte: 0x22), era: 6, size: 64)])
         let client = TxSubmission2Client(channel: ch, demux: demux)
 
-        let runTask = Task { try await client.run(provider: EmptyMempool()) }
-        await Task.yield()
-        await Task.yield()
+        let runTask = Task { try await client.run(provider: mempool) }
+        try await expectInitialize(ch)
 
-        try await injectServer(.requestTxs([makeTxId(byte: 0x22)]), into: ch)
+        try await injectServer(.requestTxIds(blocking: true, ackCount: 0, reqCount: 1), into: ch)
+        try await injectServer(.requestTxs([EraTxId(era: 6, id: makeTxId(byte: 0x22))]), into: ch)
         try await injectServer(.done, into: ch)
 
         try await runTask.value
@@ -280,14 +284,14 @@ struct TxSubmission2ClientTests {
     func runHandlesMultipleRequestTxIdsRounds() async throws {
         let (ch, demux) = try await makeChannel()
         let mempool = RecordingMempool()
+        await mempool.setTxIds([TxIdWithSize(id: makeTxId(byte: 0x01), era: 6, size: 64)])
         let client = TxSubmission2Client(channel: ch, demux: demux)
 
         let runTask = Task { try await client.run(provider: mempool) }
-        await Task.yield()
-        await Task.yield()
+        try await expectInitialize(ch)
 
         // Buffer all three server messages up front; the client processes them sequentially.
-        try await injectServer(.requestTxIds(blocking: false, ackCount: 0, reqCount: 3), into: ch)
+        try await injectServer(.requestTxIds(blocking: true, ackCount: 0, reqCount: 3), into: ch)
         try await injectServer(.requestTxIds(blocking: false, ackCount: 0, reqCount: 2), into: ch)
         try await injectServer(.done, into: ch)
 
@@ -302,15 +306,14 @@ struct TxSubmission2ClientTests {
         let (ch, demux) = try await makeChannel()
         let mempool = RecordingMempool()
         let txId = makeTxId(byte: 0x55)
-        await mempool.setTxIds([TxIdWithSize(id: txId, size: 64)])
+        await mempool.setTxIds([TxIdWithSize(id: txId, era: 6, size: 64)])
         let client = TxSubmission2Client(channel: ch, demux: demux)
 
         let runTask = Task { try await client.run(provider: mempool) }
-        await Task.yield()
-        await Task.yield()
+        try await expectInitialize(ch)
 
-        try await injectServer(.requestTxIds(blocking: false, ackCount: 0, reqCount: 5), into: ch)
-        try await injectServer(.requestTxs([txId]), into: ch)
+        try await injectServer(.requestTxIds(blocking: true, ackCount: 0, reqCount: 5), into: ch)
+        try await injectServer(.requestTxs([EraTxId(era: 6, id: txId)]), into: ch)
         try await injectServer(.done, into: ch)
 
         try await runTask.value
@@ -328,8 +331,7 @@ struct TxSubmission2ClientTests {
         let client = TxSubmission2Client(channel: ch, demux: demux)
 
         let runTask = Task { try await client.run(provider: EmptyMempool()) }
-        await Task.yield()
-        await Task.yield()
+        try await expectInitialize(ch)
 
         // Cancel while the client is suspended in driver.receive().
         // AsyncStream.next() returns nil on cancellation; ProtocolDriver then

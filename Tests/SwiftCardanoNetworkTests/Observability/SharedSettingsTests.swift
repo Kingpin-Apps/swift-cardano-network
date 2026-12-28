@@ -72,7 +72,7 @@ import Testing
     }
 }
 
-@Suite("Metrics options") struct MetricsOptionTests {
+@Suite("Metrics options", .serialized) struct MetricsOptionTests {
 
     @Test("prefix and global dimensions are applied")
     func identity() {
@@ -83,6 +83,18 @@ import Testing
             CardanoMetrics.handshakeTotal, [("result", "accepted")], config: config)
         #expect(metric.label == "wallet_handshake_total")
         #expect(metric.dimensions.map { "\($0.0)=\($0.1)" } == ["result=accepted", "app=a", "region=eu"])
+    }
+
+    @Test("the configuration of a connection takes effect, and the defaults do not undo it")
+    func fromConnection() async throws {
+        defer { CardanoMetrics.configure(MetricsConfig()) }
+        let peer = try await ManualPeer()
+        var config = peer.configuration
+        config.metrics.namePrefix = "wallet"
+        await (try CardanoNode.connectToNode(config: config)).close()
+        CardanoMetrics.configure(fromConnection: MetricsConfig())
+        #expect(CardanoMetrics.counter(CardanoMetrics.handshakeTotal).label == "wallet_handshake_total")
+        await peer.stop()
     }
 
     @Test("the defaults change nothing, and disabled metrics go nowhere")
@@ -117,5 +129,22 @@ import Testing
                 }
             }
         }
+    }
+}
+
+@Suite("Limits in a configuration file") struct LimitConfigurationTests {
+
+    @Test("limits can be given one by one")
+    func partialLimits() throws {
+        let json = #"{"replyTimeLimits": {"handshakeSeconds": 3}, "fetchLimits": {"maxBlocks": 7}}"#
+        let config = try JSONDecoder().decode(ProtocolConfig.self, from: Data(json.utf8))
+        #expect(config.replyTimeLimits.handshakeSeconds == 3)
+        #expect(config.replyTimeLimits.blockFetchSeconds == 60)
+        #expect(config.fetchLimits.maxBlocks == 7)
+        #expect(config.messageSizeLimits == MessageSizeLimits())
+        let copy = try JSONDecoder().decode(
+            ProtocolConfig.self, from: try JSONEncoder().encode(config))
+        #expect(copy.replyTimeLimits == config.replyTimeLimits)
+        #expect(copy.fetchLimits == config.fetchLimits)
     }
 }

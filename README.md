@@ -169,7 +169,7 @@ config.protocol.ntnVersions             = [15, 14]  // NtN Handshake versions (h
 config.protocol.ntcVersions             = [16, 15]  // NtC Handshake versions
 config.protocol.keepAliveIntervalSeconds = 60.0      // 0 turns the background KeepAlive loop off
 config.protocol.keepAliveTimeoutSeconds  = 10.0
-config.protocol.initiatorOnly            = true      // advertise InitiatorOnly (default false)
+config.protocol.initiatorOnly            = true      // advertise InitiatorOnly (default)
 ```
 
 NtN v15 (SRV support) is wire-identical to v14 and is proposed by default. cardano-node no longer supports anything before v14. Set `initiatorOnly` for clients that only talk to a node and run no responder protocols; peer sharing is then advertised as disabled, as upstream requires.
@@ -237,7 +237,7 @@ for try await event in connection.follow() {
 - `.rollForward(EraBlockHeader, Tip)` — new decoded era-tagged block header available
 - `.rollBackward(Point, Tip)` — chain rolled back; resync from `point`
 
-Breaking out of a `for try await` loop or cancelling the enclosing `Task` terminates the stream cleanly.
+Breaking out of a `for try await` loop or cancelling the enclosing `Task` terminates the stream cleanly. The next event is requested only when the loop asks for it.
 
 ### BlockFetch (NtN only)
 
@@ -256,7 +256,7 @@ for block in blocks {
 }
 ```
 
-The `blockFetch.fetch(from:to:)` overload without `SwiftCardanoCore` returns `[ByteBuffer]` (raw CBOR), one buffer per block. Throws `BlockFetchError.emptyBatch` if the node has no blocks in the requested range.
+The `blockFetch.fetch(from:to:)` overload without `SwiftCardanoCore` returns `[ByteBuffer]` (raw CBOR), one buffer per block. These buffers are the peer's unverified answer; the `[EraBlock]` form checks the two points, the links between the blocks and the body hashes of Shelley+ blocks. Throws `BlockFetchError.emptyBatch` if the node has no blocks in the requested range. `config.protocol.fetchLimits` limits the blocks and bytes of one call.
 
 ### LocalTxSubmission (NtC only)
 
@@ -295,6 +295,8 @@ The `Era` enum covers all Cardano eras and maps to the wire tag used by the Ouro
 | `.conway`  | 6        |
 
 `TxRejection` also provides a `humanReadable` property that renders the rejection reason as a human-readable string, and `decodedPrimitive()` for walking the raw CBOR structure.
+
+Submissions on one connection run one at a time. Cancelling the call does not take the transaction back: the node may still accept it. Until the node has answered, further calls throw `ProtocolError.replyPending`.
 
 ### LocalStateQuery (NtC only)
 
@@ -396,6 +398,8 @@ Pull-based transaction propagation with a remote peer. Implement the `TxSubmissi
 try await connection.serveTransactions(provider: myMempool)
 ```
 
+Give each `TxIdWithSize` the era of the transaction (`CardanoEraIndex.conway`). The remote is disconnected if it acknowledges or requests something that was not offered. Return no ids from a blocking request to end the protocol. It can run once per connection.
+
 ### PeerSharing (NtN only)
 
 Request peer addresses from a remote peer that has enabled peer sharing (NtN v14+). This protocol is used by the `OutboundGovernor` automatically when peer sharing is enabled.
@@ -410,7 +414,7 @@ for peer in peers {
 try await ps.done()
 ```
 
-Enable peer sharing in the handshake by setting `config.protocol.peerSharing = 1` before connecting.
+Enable peer sharing in the handshake by setting `config.protocol.peerSharing = 1` and `config.protocol.initiatorOnly = false` before connecting. The remote may then start protocols of its own, which ends the connection because it runs no responders, so use such a connection for the request only.
 
 ### KeepAlive (NtN only)
 
@@ -421,7 +425,7 @@ let rtt: Duration = try await connection.keepAlive()          // uses keepAliveT
 let quick = try await connection.keepAlive(timeoutSeconds: 2)
 ```
 
-Probes run one at a time, so `keepAlive()` and the background loop never clash. `close()` sends KeepAlive `MsgDone` before closing the socket.
+Probes run one at a time, so `keepAlive()` and the background loop never clash. `close()` sends KeepAlive `MsgDone` before closing the socket, and ends within about a second also when the peer does not read. The loop looks only at KeepAlive replies; the other protocols have time limits of their own in `config.protocol.replyTimeLimits`.
 
 ### Handshake query
 
