@@ -423,6 +423,9 @@ public struct PState: Serializable {
     /// registered pool in the second map settles it: the older layout has pending
     /// updates there, and a pool has to be registered first.
     private static func isPerPoolLayout(_ f: [Primitive]) throws -> Bool {
+        // A fifth element is a map of VRF key hashes in the older layout, and a set of
+        // BLS key hashes in the newer one.
+        if f.count > 4, LedgerCBOR.pairsIfMap(f[4]) == nil { return true }
         if let (_, value) = try mapPairs(f[0], label: "first map").first {
             return value.integerValue != nil
         }
@@ -759,9 +762,17 @@ public struct CertState: Serializable {
     }
 
     public init(from primitive: Primitive) throws {
-        guard case .list(let f) = primitive, f.count >= 3 else {
+        guard case .list(let f) = primitive else {
             throw LedgerStateDecodingError.unexpectedFormat(
-                "CertState: expected [VState, PState, DState]")
+                "CertState: expected [VState, PState, DState], got \(primitive)")
+        }
+        if f.count == 2 {
+            throw LedgerStateDecodingError.unexpectedFormat(
+                "CertState: the form of the eras before Conway, [PState, DState], is not supported")
+        }
+        guard f.count >= 3 else {
+            throw LedgerStateDecodingError.unexpectedFormat(
+                "CertState: expected [VState, PState, DState], got \(f.count) elements")
         }
         vstate = try VState(from: f[0])
         pstate = try PState(from: f[1])

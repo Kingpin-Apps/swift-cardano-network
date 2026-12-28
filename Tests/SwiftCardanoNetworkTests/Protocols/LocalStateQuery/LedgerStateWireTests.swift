@@ -194,6 +194,112 @@ struct EpochStateWireTests {
         #expect(snapshot.poolSnapshots.count == 1)
         #expect(try Array(snapshot.toCBORData()) == hexBytes(hex))
     }
+
+    // MARK: Newer forms
+
+    /// `[stake, ratio, owners, ownersStake, vrf, (blsKey,) pledge, cost, margin,
+    /// numDelegators, account]`, where the pool has 5 of 8 lovelace.
+    private static func poolSnapshot(vrf: String, delegators: String, hasBlsKey: Bool) -> String {
+        join(
+            hasBlsKey ? "8b" : "8a", "05 d81e820508 d9010280 00", hash32(vrf),
+            hasBlsKey ? "80" : "", "01 02 d81e820102", delegators, credential("cc"))
+    }
+
+    /// Two credentials with 5 and 3 lovelace, and two pools, of which one has no delegator.
+    private static func snapshot(hasBlsKey: Bool = true) -> String {
+        join(
+            "82 a2", credential("11"), "82 05", pool, credential("12"), "82 03", pool, "a2", pool,
+            poolSnapshot(vrf: "bb", delegators: "02", hasBlsKey: hasBlsKey), hash28("98"),
+            poolSnapshot(vrf: "ba", delegators: "00", hasBlsKey: hasBlsKey))
+    }
+
+    private static let empty = "82 a0 a0"
+
+    /// An epoch state with the given mark, set and go.
+    private static func epochState(_ mark: String, _ set: String, _ go: String) -> String {
+        join("84 82 18 64 18 c8", ledgerState(), "84", mark, set, go, "05 82 a0 06")
+    }
+
+    @Test("Snapshots inside a list with Leios values are read", arguments: [
+        "83 %@ 00 00",  // cardano-ledger-core 1.22 and 1.23
+        "84 %@ 00 00 00",  // 1.25
+        "84 %@ 19 0258 19 0190 0a",
+    ])
+    func wrappedSnapshots(mark: String) async throws {
+        let mark = mark.replacingOccurrences(of: "%@", with: Self.snapshot())
+        let bytes = hexBytes(
+            Self.epochState(mark, "82" + Self.empty + "80", "81" + Self.snapshot()))
+        let state = try await ask(byteString(bytes)) { try await $0.queryCurrentEpochState() }
+        try check(state)
+        let plain = try decode(StakeSnapshot.self, Self.snapshot())
+        #expect(plain.stake.map(\.lovelace).sorted() == [3, 5])
+        #expect(plain.poolSnapshots.count == 2)
+        #expect(state.snapshots.stakeMark == plain)
+        #expect(state.snapshots.stakeSet == StakeSnapshot())
+        #expect(state.snapshots.stakeGo == plain)
+        #expect(state.snapshots.fee == 5)
+        // A map has no order, so the entries are compared as sets.
+        let written = try CurrentEpochState.fromCBOR(data: state.toCBORData()).snapshots.stakeMark
+        #expect(Set(written.stake) == Set(plain.stake))
+        #expect(Set(written.delegations) == Set(plain.delegations))
+        #expect(written.poolSnapshots == plain.poolSnapshots)
+    }
+
+    @Test("A list that does not hold a snapshot throws", arguments: ["81 80", "81 81 82 a0 a0", "81 a0"])
+    func wrappedNonsense(hex: String) {
+        #expect(throws: (any Error).self) { try decode(StakeSnapshot.self, hex) }
+    }
+
+    @Test("The debug ledger state is read with a slot first and without a pool distribution",
+          arguments: ["86 0a", "87 1a00989680 0a"], [true, false])
+    func newerDebugState(head: String, hasBlsKey: Bool) async throws {
+        let snapshot = Self.snapshot(hasBlsKey: hasBlsKey)
+        let epochState = Self.epochState(
+            "83" + Self.empty + "00 00", "82" + snapshot + "80", "81" + Self.empty)
+        let blocks = "a1" + Self.pool
+        let hex = join(head, blocks, "07", blocks, "08", epochState, "80 f6")
+        let state = try await ask(byteString(hexBytes(hex))) {
+            try await $0.queryDebugLedgerState()
+        }
+        try check(state.epochState)
+        #expect(state.epochNo == 10)
+        #expect(Array(state.blocksMadePrev.values) == [7])
+        #expect(Array(state.blocksMadeCurr.values) == [8])
+        #expect(state.pulsingRewUpdate == nil)
+
+        // The set snapshot decides the leaders of this epoch.
+        #expect(state.poolDistribution.totalStake == 8)
+        #expect(state.poolDistribution.entries.count == 1)
+        let entry = try #require(state.poolDistribution.entries.first)
+        #expect(entry.poolOperator.poolKeyHash.payload == Data(repeating: 0x99, count: 28))
+        #expect(entry.stakeNumerator == 5 && entry.stakeDenominator == 8)
+        #expect(entry.absoluteStake == 5)
+        #expect(entry.vrfKeyHash.payload == Data(repeating: 0xBB, count: 32))
+        let written = try DebugLedgerState.fromCBOR(data: state.toCBORData())
+        #expect(written.epochNo == 10)
+        #expect(written.poolDistribution == state.poolDistribution)
+    }
+
+    @Test("A pool distribution that was sent is not replaced", arguments: ["87 0a", "88 05 0a"])
+    func sentDistribution(head: String) throws {
+        let hex = join(
+            head, "a0 a0", Self.epochState(Self.empty, Self.snapshot(), Self.empty), "80 82 a1",
+            hash28("97"), "83 d81e820101 09", hash32("aa"), "09 f6")
+        let state = try decode(DebugLedgerState.self, hex)
+        #expect(state.epochNo == 10)
+        #expect(state.poolDistribution.totalStake == 9)
+        #expect(state.poolDistribution.entries.map(\.absoluteStake) == [9])
+    }
+
+    @Test("A debug ledger state without any pool distribution throws", arguments: [
+        // The older snapshot does not have the stake of a pool.
+        join("86 0a a0 a0", epochState(empty, join("83", stake, delegations, pools), empty), "80 f6"),
+        // A slot, and then too few elements.
+        join("86 05 0a a0 a0", epochState(empty, empty, empty), "80"),
+    ])
+    func noDistribution(hex: String) {
+        #expect(throws: LedgerStateDecodingError.self) { try decode(DebugLedgerState.self, hex) }
+    }
 }
 
 // MARK: - Certificate state
@@ -298,6 +404,32 @@ struct CertStateWireTests {
         #expect(state.retiring == [pool: 5])
         #expect(state.vrfKeyHashes[pool]?.payload == Data(repeating: 0xBB, count: 32))
         #expect(try PState.fromCBOR(data: state.toCBORData()) == state)
+    }
+
+    @Test("PState reads the set of BLS key hashes after the pools", arguments: [0, 1])
+    func blsKeyHashes(pools: Int) throws {
+        let states = pools == 0
+            ? "a0" : join("a1", hash28("99"), poolState(deposit: "07", members: 11))
+        let hex = join("85 a0", states, "a0 a0 d9010281", hash28("77"))
+        let state = try decode(PState.self, hex)
+        #expect(state.poolStates.count == pools)
+        #expect(state.deposits.values.allSatisfy { $0 == 7 })
+        #expect(try Array(state.toCBORData()) == hexBytes(hex))
+        // The older layout has a map in the same place.
+        let older = try decode(PState.self, "85 a0 a0 a0 a0 a1" + hash28("99") + hash32("bb"))
+        #expect(older.vrfKeyHashes.count == 1)
+    }
+
+    @Test("The error for an era before Conway says so")
+    func earlierEra() throws {
+        let dstate = "84 82 a0 a0 a0 a0 84 a0 a0 00 00"
+        for hex in ["82 84 a0 a0 a0 a0" + dstate, "82 85 a0 a0 a0 a0 80" + dstate] {
+            let error = #expect(throws: LedgerStateDecodingError.self) {
+                try decode(CertState.self, hex)
+            }
+            #expect(error.map(String.init(describing:))?.contains("before Conway") == true)
+        }
+        _ = try decode(CertState.self, "83 83 a0 a0 00 84 a0 a0 a0 a0" + dstate)
     }
 
     @Test("PState throws for a pool record of another form")
