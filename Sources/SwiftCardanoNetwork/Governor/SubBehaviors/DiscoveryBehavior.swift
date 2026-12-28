@@ -3,12 +3,17 @@ public struct DiscoveryConfig: Sendable {
     /// The maximum number of peers to accumulate in the discovered pool
     /// before pausing further `MsgShareRequest` traffic. Each request asks
     /// for `(highWaterMark - discovered.count)` peers, so the high-water
-    /// mark also bounds the per-request `amount`. The default of `100`
-    /// matches `pallas-network2`.
+    /// mark also bounds the per-request `amount`. The pool never grows past
+    /// this number. The default of `100` matches `pallas-network2`.
     public var highWaterMark: UInt8
 
-    public init(highWaterMark: UInt8 = 100) {
+    /// Most peers to ask one peer for. `nil` (the default) asks for all that
+    /// are missing; a lower value keeps one peer from filling the whole pool.
+    public var maxPeersPerRequest: UInt8?
+
+    public init(highWaterMark: UInt8 = 100, maxPeersPerRequest: UInt8? = nil) {
         self.highWaterMark = highWaterMark
+        self.maxPeersPerRequest = maxPeersPerRequest
     }
 }
 
@@ -62,6 +67,8 @@ public struct DiscoveryBehavior: PeerVisitor {
     }
 
     /// Drain a stashed `MsgSharePeers` response from `state` into the pool.
+    /// Addresses beyond `highWaterMark`, and addresses with port 0 (which
+    /// cannot be dialled), are dropped.
     /// Transitions the peer's local peer-sharing state machine to `.done`
     /// so the same peer is not re-requested later.
     ///
@@ -70,7 +77,8 @@ public struct DiscoveryBehavior: PeerVisitor {
     /// `peerSharingResponse` slot if multiple visitors care about it.
     public mutating func tryTakePeers(_ state: inout PeerState) {
         guard let peers = state.peerSharingResponse else { return }
-        for addr in peers {
+        for addr in peers where addr.port != 0 {
+            guard needsMorePeers else { break }
             discovered.insert(PeerID(addr))
         }
         state.peerSharingResponse = nil
@@ -88,7 +96,8 @@ public struct DiscoveryBehavior: PeerVisitor {
         guard peerIsAvailable(state) else { return }
 
         let deficit = Int(config.highWaterMark) - discovered.count
-        let amount = UInt8(min(deficit, Int(UInt8.max)))
+        let amount = UInt8(min(deficit, Int(config.maxPeersPerRequest ?? .max)))
+        guard amount > 0 else { return }
         outbound.push(.send(pid, .peerSharing(.shareRequest(amount: amount))))
     }
 

@@ -25,7 +25,7 @@ private func neg(version: UInt16 = NodeToNodeVersion.v14, magic: UInt32 = 764_82
         let c = HandshakeBehaviorConfig(networkMagic: 1)
         #expect(c.ntnVersions == [15, 14])
         #expect(c.peerSharingFlag == 1)
-        #expect(c.initiatorOnly == false)
+        #expect(c.initiatorOnly == true)   // no responders to offer
     }
 }
 
@@ -65,9 +65,23 @@ private func neg(version: UInt16 = NodeToNodeVersion.v14, magic: UInt32 = 764_82
             Issue.record("expected NtN version data"); return
         }
         #expect(magic == 764_824_073)
-        #expect(initOnly == false)
-        #expect(ps == 1)            // default peerSharingFlag
+        #expect(initOnly == true)
+        #expect(ps == 0)            // peer sharing needs a two-way connection
         #expect(query == false)     // v14 ≥ v13 → query field present
+    }
+
+    @Test func twoWayConfigAdvertisesPeerSharing() {
+        var b = HandshakeBehavior(config: HandshakeBehaviorConfig(networkMagic: 1, initiatorOnly: false))
+        var s = PeerState()
+        var q = OutboundQueue()
+        b.connected(pid, &s, &q)
+
+        guard case .command(.send(_, .handshake(.proposeVersions(let versions)))) = q.items.first,
+              case .nodeToNode(_, let initOnly, let ps, _) = versions[NodeToNodeVersion.v14] else {
+            Issue.record("expected proposeVersions with v14"); return
+        }
+        #expect(initOnly == false)
+        #expect(ps == 1)
     }
 
     @Test func peerSharingFieldOmittedBelowV11() {
@@ -149,6 +163,33 @@ private func neg(version: UInt16 = NodeToNodeVersion.v14, magic: UInt32 = 764_82
         }
         #expect(p == pid)
         #expect(v.version == NodeToNodeVersion.v14)
+    }
+
+    @Test(arguments: [
+        (UInt16(7), UInt32(764_824_073), HandshakeMismatchError.versionNotProposed(7)),
+        (UInt16(999), UInt32(2), HandshakeMismatchError.versionNotProposed(999)),
+        (UInt16(0), UInt32(764_824_073), HandshakeMismatchError.versionNotProposed(0)),
+        (UInt16(15), UInt32(2), HandshakeMismatchError.wrongNetwork(expected: 764_824_073, received: 2)),
+    ])
+    func acceptedWithForeignVersionOrNetworkIsAViolation(
+        version: UInt16, magic: UInt32, expected: HandshakeMismatchError
+    ) {
+        var b = HandshakeBehavior(config: freshConfig())
+        var s = PeerState()
+        s.connection = .connected
+        s.handshake = .accepted
+        s.negotiatedVersion = neg(version: version, magic: magic)
+        var q = OutboundQueue()
+
+        b.inboundMessage(pid, &s, &q)
+
+        #expect(q.isEmpty)
+        #expect(s.violation)
+        #expect(s.negotiatedVersion == nil)
+        guard case .errored(let err) = s.connection else {
+            Issue.record("expected .errored, got \(s.connection)"); return
+        }
+        #expect(err as? HandshakeMismatchError == expected)
     }
 
     @Test func acceptedNoOpsWithoutNegotiatedVersion() {

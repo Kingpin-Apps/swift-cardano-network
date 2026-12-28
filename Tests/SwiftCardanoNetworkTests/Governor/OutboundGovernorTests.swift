@@ -11,12 +11,13 @@ private func pid(_ i: Int) -> PeerID {
 
 private func makeGovernor(
     discovery: DiscoveryConfig = .init(),
-    promotion: PromotionConfig = .init()
+    promotion: PromotionConfig = .init(),
+    initiatorOnly: Bool = true
 ) -> (OutboundGovernor, EmulatedInterface) {
     let iface = EmulatedInterface()
     let g = OutboundGovernor(
         interface: iface,
-        handshakeConfig: HandshakeBehaviorConfig(networkMagic: 764_824_073),
+        handshakeConfig: HandshakeBehaviorConfig(networkMagic: 764_824_073, initiatorOnly: initiatorOnly),
         discoveryConfig: discovery,
         promotionConfig: promotion
     )
@@ -299,7 +300,10 @@ private func acceptVersionMessage() -> AnyMiniProtocolMessage {
 @Suite("OutboundGovernor — peer-sharing responder") struct OutboundGovernorPeerSharingResponderTests {
 
     @Test func inboundShareRequestEmitsPeersRequested() async {
-        let (g, iface) = makeGovernor(promotion: PromotionConfig(maxWarmPeers: 5, maxHotPeers: 5))
+        let (g, iface) = makeGovernor(
+            promotion: PromotionConfig(maxWarmPeers: 5, maxHotPeers: 5),
+            initiatorOnly: false
+        )
         await g.start()
 
         let collector = Task<GovernorEvent?, Never> {
@@ -331,8 +335,19 @@ private func acceptVersionMessage() -> AnyMiniProtocolMessage {
     }
 
     @Test func replyPeerShareDispatchesSharePeersWithoutAdvancingInitiatorMachine() async {
-        let (g, iface) = makeGovernor()
+        // A reply is only legal on an open connection whose peer has asked.
+        let (g, iface) = makeGovernor(
+            discovery: DiscoveryConfig(highWaterMark: 0),
+            initiatorOnly: false
+        )
+        await g.start()
         await g.includePeer(pid(1))
+        await g.housekeeping()
+        iface.emit(.connected(pid(1)))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        iface.emit(.messageReceived(pid(1), acceptVersionMessage()))
+        iface.emit(.messageReceived(pid(1), .peerSharing(.shareRequest(amount: 10))))
+        try? await Task.sleep(nanoseconds: 50_000_000)
         _ = iface.drainCommands()
 
         let peers: [PeerAddress] = [.ipv4(addr: 0x0A00_0001, port: 3001)]
@@ -348,6 +363,7 @@ private func acceptVersionMessage() -> AnyMiniProtocolMessage {
         // Initiator-side peerSharing state must not have advanced.
         let snapshot = await g.peerSnapshot()
         #expect(snapshot[pid(1)]?.peerSharing == .idle)
+        await g.stop()
     }
 }
 

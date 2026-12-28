@@ -31,8 +31,9 @@ public struct PeerState: @unchecked Sendable {
     /// to trigger an immediate ban.
     public var violation: Bool
 
-    /// Number of recoverable errors observed for this peer. `PromotionBehavior`
-    /// bans the peer when `errorCount > maxErrorCount`.
+    /// Number of recoverable errors on established connections since the peer
+    /// last answered a keep-alive. `PromotionBehavior` bans the peer when
+    /// `errorCount > maxErrorCount`. Failed dials and timeouts are not counted.
     public var errorCount: UInt32
 
     /// Last time a message was observed from this peer, for diagnostic purposes.
@@ -61,7 +62,8 @@ public struct PeerState: @unchecked Sendable {
     /// Set by the governor's inbound-apply layer when an inbound
     /// `MsgShareRequest(amount)` arrives. `PeerSharingResponderBehavior`
     /// consumes it on the next visitor pass, emits
-    /// `GovernorEvent.peersRequested`, and clears the field — the
+    /// `GovernorEvent.peersRequested`, and clears the field (`shareReplyDue`
+    /// stays set until the reply is sent) — the
     /// application is then responsible for calling
     /// `OutboundGovernor.replyPeerShare(_:peers:)` to send `MsgSharePeers`.
     /// Mirrors the `amount` carried inside pallas's
@@ -74,6 +76,41 @@ public struct PeerState: @unchecked Sendable {
     /// `HandshakeBehavior` to construct a typed `HandshakeRefusedError`
     /// rather than a generic sentinel.
     public var lastHandshakeRefusal: RefuseReason?
+
+    /// Amount in our outstanding `MsgShareRequest`, or `nil` if none is
+    /// outstanding. A reply may not be longer than this.
+    public internal(set) var peerSharingRequested: UInt8? = nil
+
+    /// Amount in the peer's `MsgShareRequest` that we still have to answer, or
+    /// `nil` if no reply is due. The peer must wait for the reply before it
+    /// sends another request.
+    public internal(set) var shareReplyDue: UInt8? = nil
+
+    /// Number that the governor gave to the current connection. Commands made
+    /// for an earlier connection to the same peer are recognised by it.
+    public internal(set) var connectionID: UInt64 = 0
+
+    /// `true` from the moment the governor asks for the connection to be
+    /// closed until the interface reports the close. Events of the connection
+    /// are ignored and no new dial is made in this time.
+    public internal(set) var awaitingClose: Bool = false
+
+    /// `true` once the peer has answered a keep-alive on this connection.
+    public internal(set) var hasAnsweredKeepAlive: Bool = false
+
+    /// When the outstanding request of each protocol was sent; `nil` if no
+    /// answer is outstanding.
+    public internal(set) var handshakeSentAt: ContinuousClock.Instant? = nil
+    public internal(set) var keepAliveSentAt: ContinuousClock.Instant? = nil
+    public internal(set) var peerSharingSentAt: ContinuousClock.Instant? = nil
+
+    /// Failed connections since the peer last answered a keep-alive. Sets the
+    /// delay before the next attempt. Unlike `errorCount` it never leads to a
+    /// ban, because a dial also fails when our own network is down.
+    public internal(set) var failureCount: UInt32 = 0
+
+    /// A cold peer is not promoted before this time.
+    public internal(set) var retryAfter: ContinuousClock.Instant? = nil
 
     // MARK: - Init
 
@@ -120,8 +157,8 @@ public struct PeerState: @unchecked Sendable {
 
 extension PeerState {
     /// Reinitialise transient per-connection state for a reconnect attempt.
-    /// Preserves `promotion`, `errorCount`, `violation`, and `lastSeen` so
-    /// reputation persists across connection cycles. The caller is
+    /// Preserves `promotion`, `errorCount`, `violation`, `failureCount`,
+    /// `retryAfter` and `lastSeen` so reputation persists across connection cycles. The caller is
     /// responsible for setting `connection` (typically to `.disconnected`
     /// or `.new`).
     public mutating func resetForReconnect() {
@@ -137,6 +174,13 @@ extension PeerState {
         keepAliveCookieInFlight   = nil
         inboundPeerSharingRequest = nil
         lastHandshakeRefusal      = nil
+        peerSharingRequested      = nil
+        shareReplyDue             = nil
+        awaitingClose             = false
+        hasAnsweredKeepAlive      = false
+        handshakeSentAt           = nil
+        keepAliveSentAt           = nil
+        peerSharingSentAt         = nil
     }
 }
 
@@ -147,6 +191,16 @@ extension PeerState {
     public var isInitialized: Bool {
         if case .initialized = connection { return true }
         return false
+    }
+
+    /// `true` while messages may be exchanged with the peer: the connection is
+    /// open, is not about to be closed, and the peer is warm or hot.
+    var isServed: Bool {
+        guard !awaitingClose, promotion == .warm || promotion == .hot else { return false }
+        switch connection {
+        case .connected, .initialized: return true
+        case .new, .connecting, .disconnected, .errored: return false
+        }
     }
 
     /// `true` when the negotiated NtN version data carried `peerSharing == 1`,

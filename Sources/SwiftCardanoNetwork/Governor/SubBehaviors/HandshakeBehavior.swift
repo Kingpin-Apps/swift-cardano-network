@@ -12,23 +12,33 @@ public struct HandshakeBehaviorConfig: Sendable {
     public var ntnVersions: [UInt16]
 
     /// Local advertised peer-sharing willingness (§3.11). `1` = enabled, `0`
-    /// = disabled. Only included in version data for v11+.
+    /// = disabled. Only included in version data for v11+. Has no effect while
+    /// `initiatorOnly` is set: peer sharing is then advertised as disabled.
     public var peerSharingFlag: UInt8
 
     /// Whether to advertise as initiator-only (no responder protocols).
+    ///
+    /// The default is `true`, because the only responder here is the one for
+    /// peer sharing. Set it to `false` to exchange addresses with peers that
+    /// share only over two-way connections. A node may then also start its
+    /// own KeepAlive or ChainSync on the connection, for which there is no
+    /// responder; the governor closes the connection when that happens.
     public var initiatorOnly: Bool
 
     public init(
         networkMagic: UInt32,
         ntnVersions: [UInt16] = NodeToNodeVersion.supported,
         peerSharingFlag: UInt8 = 1,
-        initiatorOnly: Bool = false
+        initiatorOnly: Bool = true
     ) {
         self.networkMagic = networkMagic
         self.ntnVersions = ntnVersions
         self.peerSharingFlag = peerSharingFlag
         self.initiatorOnly = initiatorOnly
     }
+
+    /// `true` when peers may send us `MsgShareRequest`.
+    var offersPeerSharing: Bool { peerSharingFlag == 1 && !initiatorOnly }
 }
 
 /// Sub-behavior that drives the NtN Handshake mini-protocol within the
@@ -42,6 +52,8 @@ public struct HandshakeBehaviorConfig: Sendable {
 /// - On `state.handshake == .accepted`: transitions `state.connection` to
 ///   `.initialized` and emits `GovernorEvent.peerConnected(_, version)`.
 ///   Requires `state.negotiatedVersion` to have been set by the apply layer.
+///   If the version was not proposed or the network magic differs, the peer
+///   is marked as a violator with a `HandshakeMismatchError` instead.
 /// - On `state.handshake == .refused`: transitions `state.connection` to
 ///   `.errored(HandshakeRefusedError())`. The apply layer is expected to
 ///   have stashed the actual `RefuseReason` (see Phase 13.7); for now we
@@ -82,6 +94,12 @@ public struct HandshakeBehavior: PeerVisitor {
         switch state.handshake {
         case .accepted:
             guard let neg = state.negotiatedVersion else { return }
+            if let mismatch = mismatch(of: neg) {
+                state.negotiatedVersion = nil
+                state.violation = true
+                state.connection = .errored(mismatch)
+                return
+            }
             state.connection = .initialized
             outbound.push(.peerConnected(pid, neg))
 
@@ -97,10 +115,25 @@ public struct HandshakeBehavior: PeerVisitor {
 
     // MARK: - Helpers
 
+    private func mismatch(of neg: NegotiatedVersion) -> HandshakeMismatchError? {
+        guard config.ntnVersions.contains(neg.version) else {
+            return .versionNotProposed(neg.version)
+        }
+        guard case .nodeToNode(let magic, _, _, _) = neg.versionData else {
+            return .wrongNetwork(expected: config.networkMagic, received: nil)
+        }
+        guard magic == config.networkMagic else {
+            return .wrongNetwork(expected: config.networkMagic, received: magic)
+        }
+        return nil
+    }
+
     private func buildVersionMap() -> [UInt16: HandshakeVersionData] {
         var map: [UInt16: HandshakeVersionData] = [:]
         for v in config.ntnVersions {
-            let peerSharing: UInt8? = v >= NodeToNodeVersion.v11 ? config.peerSharingFlag : nil
+            let peerSharing: UInt8? = v >= NodeToNodeVersion.v11
+                ? (config.initiatorOnly ? 0 : config.peerSharingFlag)
+                : nil
             let query: Bool? = v >= NodeToNodeVersion.v13 ? false : nil
             map[v] = .nodeToNode(
                 networkMagic: config.networkMagic,

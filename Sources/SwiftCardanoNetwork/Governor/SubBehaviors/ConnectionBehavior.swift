@@ -12,15 +12,16 @@ public struct ConnectionBehaviorConfig: Sendable {
 /// ## Decision matrix
 ///
 /// **`needsConnection`** fires when we should dial a peer:
-/// connection is `.new` or `.disconnected` AND promotion is `.warm`/`.hot`.
+/// connection is `.new` or `.disconnected` AND promotion is `.warm`/`.hot`,
+/// and an earlier connection is not still being closed.
 ///
 /// **`needsDisconnect`** fires when we should tear a connection down:
-/// connection is `.errored`, OR connection is `.connected`/`.initialized` but
-/// promotion is `.cold`/`.banned`.
+/// connection is `.errored`, OR connection is `.connecting`/`.connected`/
+/// `.initialized` but promotion is `.cold`/`.banned`.
 ///
-/// Both decisions are evaluated on every housekeeping tick. The `errored`
-/// visitor hook fires an additional disconnect when the governor reports an
-/// error event for a peer.
+/// Both decisions are evaluated on every housekeeping tick. A disconnect is
+/// also decided right after every other change of the peer (message, error,
+/// manual ban or demotion), so that a banned peer is cut off at once.
 public struct ConnectionBehavior: PeerVisitor {
 
     public var config: ConnectionBehaviorConfig
@@ -37,6 +38,7 @@ public struct ConnectionBehavior: PeerVisitor {
     // MARK: - Predicates
 
     static func needsConnection(_ state: PeerState) -> Bool {
+        if state.awaitingClose { return false }
         switch state.connection {
         case .connected, .connecting, .initialized, .errored:
             return false
@@ -48,13 +50,22 @@ public struct ConnectionBehavior: PeerVisitor {
         }
     }
 
+    /// `true` until the handshake of a wanted connection is complete.
+    static func isOpening(_ state: PeerState) -> Bool {
+        guard !state.awaitingClose else { return false }
+        switch state.connection {
+        case .connecting, .connected: return true
+        case .new, .initialized, .disconnected, .errored: return false
+        }
+    }
+
     static func needsDisconnect(_ state: PeerState) -> Bool {
         switch state.connection {
         case .errored:
             return true
-        case .new, .connecting, .disconnected:
+        case .new, .disconnected:
             return false
-        case .connected, .initialized:
+        case .connecting, .connected, .initialized:
             switch state.promotion {
             case .cold, .banned: return true
             case .warm, .hot:    return false
@@ -78,14 +89,44 @@ public struct ConnectionBehavior: PeerVisitor {
                 .increment()
         }
 
-        if Self.needsDisconnect(state) {
-            outbound.push(.disconnect(pid))
-        }
+        disconnectIfNeeded(pid, state, &outbound)
+    }
+
+    public mutating func connected(
+        _ pid: PeerID,
+        _ state: inout PeerState,
+        _ outbound: inout OutboundQueue
+    ) {
+        disconnectIfNeeded(pid, state, &outbound)
     }
 
     public mutating func errored(
         _ pid: PeerID,
         _ state: inout PeerState,
+        _ outbound: inout OutboundQueue
+    ) {
+        disconnectIfNeeded(pid, state, &outbound)
+    }
+
+    public mutating func inboundMessage(
+        _ pid: PeerID,
+        _ state: inout PeerState,
+        _ outbound: inout OutboundQueue
+    ) {
+        disconnectIfNeeded(pid, state, &outbound)
+    }
+
+    public mutating func tagged(
+        _ pid: PeerID,
+        _ state: inout PeerState,
+        _ outbound: inout OutboundQueue
+    ) {
+        disconnectIfNeeded(pid, state, &outbound)
+    }
+
+    private func disconnectIfNeeded(
+        _ pid: PeerID,
+        _ state: PeerState,
         _ outbound: inout OutboundQueue
     ) {
         if Self.needsDisconnect(state) {
