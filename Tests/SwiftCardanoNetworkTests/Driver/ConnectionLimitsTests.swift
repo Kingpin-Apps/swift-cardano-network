@@ -230,18 +230,20 @@ private let batchDone: [UInt8] = [0x81, 0x05]
         #expect(ProtocolLimits.localHandshake(config: config).receiveSeconds(BlockFetchState.idle) == nil)
     }
 
-    @Test("a peer that stops reading cannot hold up a probe or close()")
-    func peerStopsReading() async throws {
+    @Test("a peer that stops reading cannot hold up a probe or close()", arguments: [true, false])
+    func peerStopsReading(probesFirst: Bool) async throws {
         let peer = try await ManualPeer(reads: false)
         let connection = try await CardanoNode.connectToNode(config: peer.configuration)
         // Fill the socket buffers.
         let filler = ByteBuffer(repeating: 0, count: 8_000_000)
         connection.channel.writeMessage(filler, protocolID: ID.blockFetch).whenComplete { _ in }
 
-        let error = try await failure { try await connection.keepAlive(timeoutSeconds: 0.1) }
-        guard case KeepAliveError.timeout? = error else {
-            Issue.record("got \(String(describing: error))")
-            return
+        if probesFirst {
+            let error = try await failure { try await connection.keepAlive(timeoutSeconds: 0.1) }
+            guard case KeepAliveError.timeout? = error else {
+                Issue.record("got \(String(describing: error))")
+                return
+            }
         }
         #expect(try await failure(within: 4) { await connection.close() } == nil)
         #expect(!connection.channel.isActive)
