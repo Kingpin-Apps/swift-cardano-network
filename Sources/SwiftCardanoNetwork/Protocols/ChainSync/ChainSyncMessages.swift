@@ -37,7 +37,12 @@ public struct Tip: Sendable {
 /// ```
 /// Byron=0  Shelley=1  Allegra=2  Mary=3  Alonzo=4  Babbage=5  Conway=6
 /// ```
-/// `rawCBOR` is the serialised block body. Decode with `swift-cardano-core`.
+/// Full blocks are sent with another number, the block tag (0 and 1 for Byron, 2 for
+/// Shelley to 7 for Conway). The library converts it.
+///
+/// `rawCBOR` is the serialised block or header. For a full Byron block it is the whole
+/// `[tag, block]` array, because the tag tells an epoch boundary block (0) from a main
+/// block (1). Decode with `swift-cardano-core`.
 public struct RawBlock: @unchecked Sendable {
     public let era: UInt64
     public var rawCBOR: ByteBuffer
