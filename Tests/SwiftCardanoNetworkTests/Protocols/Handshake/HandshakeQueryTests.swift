@@ -130,7 +130,7 @@ private func ntn(magic: UInt32 = 764_824_073, query: Bool = false) -> HandshakeV
     func defaultVersions() {
         #expect(NodeToNodeVersion.supported == [15, 14])
         #expect(ProtocolConfig().ntnVersions == [15, 14])
-        #expect(ProtocolConfig().initiatorOnly == false)
+        #expect(ProtocolConfig().initiatorOnly == true)
     }
 
     @Test("logging defaults to stderr")
@@ -205,9 +205,10 @@ struct HandshakeQueryMockTests {
         }
     }
 
-    @Test("the default proposal keeps peer sharing and sets query only when asked")
-    func defaultProposal() {
+    @Test("a two-way proposal keeps peer sharing and sets query only when asked")
+    func twoWayProposal() {
         var proto = ProtocolConfig()
+        proto.initiatorOnly = false
         proto.peerSharing = 1
         let normal = HandshakeClient.versionMap(config: proto, mode: .nodeToNode, networkMagic: 1)
         let query = HandshakeClient.versionMap(config: proto, mode: .nodeToNode, networkMagic: 1, query: true)

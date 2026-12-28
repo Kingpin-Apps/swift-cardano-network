@@ -38,9 +38,10 @@ public struct PingPongClient: Sendable {
     ///
     /// State transitions: `idle → busy → idle`.
     public func ping() async throws {
-        let driver = makeDriver()
-        try await sendPing(driver: driver)
-        try await awaitPong(driver: driver)
+        try await session().exchange { driver, _ in
+            try await sendPing(driver: driver)
+            try await awaitPong(driver: driver)
+        }
     }
 
     /// Send `count` pings (each awaiting its `pong`) then terminate with `done`.
@@ -48,20 +49,15 @@ public struct PingPongClient: Sendable {
     /// State transitions: `idle → busy → idle → … → idle → done`.
     public func run(count: Int) async throws {
         precondition(count >= 0, "count must be non-negative")
-        let driver = makeDriver()
-        for _ in 0..<count {
-            try await sendPing(driver: driver)
-            try await awaitPong(driver: driver)
-        }
-        try await sendDone(driver: driver)
+        for _ in 0..<count { try await ping() }
+        try await done()
     }
 
     /// Terminate the protocol without sending any further pings.
     ///
     /// Must be called while the local side holds agency (state `idle`).
     public func done() async throws {
-        let driver = makeDriver()
-        try await sendDone(driver: driver)
+        try await session().exchange { driver, _ in try await sendDone(driver: driver) }
     }
 
     // MARK: - Private
@@ -97,16 +93,10 @@ public struct PingPongClient: Sendable {
         }
     }
 
-    private func makeDriver() -> ProtocolDriver<PingPongCodec> {
-        let stream = demux.register(protocolID: MuxSDU.ProtocolID.pingPong)
-        return ProtocolDriver(
-            channel: channel,
-            codec: PingPongCodec(),
-            protocolID: MuxSDU.ProtocolID.pingPong,
-            initialState: PingPongState.idle,
-            inboundStream: stream,
-            protocolName: "pingPong",
-            logger: logger
-        )
+    private func session() -> ProtocolSession<PingPongCodec> {
+        demux.session(
+            protocolID: MuxSDU.ProtocolID.pingPong, channel: channel,
+            codec: PingPongCodec(), idle: PingPongState.idle,
+            protocolName: "pingPong", logger: logger)
     }
 }

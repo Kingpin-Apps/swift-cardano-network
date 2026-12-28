@@ -21,9 +21,13 @@ import Dispatch
 /// }
 /// ```
 ///
-/// Each call to `fetch` creates a fresh `ProtocolDriver` on a new inbound stream.
-/// After `batchDone` the driver is discarded; the client returns to idle and is
-/// ready to issue another range request.
+/// All clients of one connection share the protocol's state, and requests run one
+/// at a time in the order of the calls. When a call is cancelled, the rest of its
+/// batch is read and thrown away. Until it has ended, further calls throw
+/// `ProtocolError.replyPending`.
+///
+/// The result is held in memory. `ProtocolConfig.fetchLimits` limits it, and a
+/// peer that sends more is disconnected.
 ///
 /// - Note: BlockFetch is NtN-only. For NtC connections use ChainSync with
 ///   `mode: .nodeToClient`, which delivers full blocks directly.
@@ -45,15 +49,39 @@ public struct BlockFetchClient: Sendable {
 
     // MARK: - Public API
 
-    /// Download all block bodies in the half-open range `[from, to]`.
+    /// Download all block bodies in the range `[from, to]`, both ends included.
     ///
-    /// - Returns: An array of raw CBOR `ByteBuffer`s, one per block. The
-    ///   ordering matches the chain order from `from` to `to`.
-    /// - Throws: `BlockFetchError.emptyBatch` if the node reports `noBlocks`
-    ///   for the requested range, or a `ProtocolError` on protocol violations.
+    /// The buffers are the peer's answer as it came. Only their number and size
+    /// are checked, not that they are the blocks of the range. Use the
+    /// overload that returns `[EraBlock]` to have that checked, or compare the
+    /// slots, hashes and body hashes yourself.
+    ///
+    /// - Returns: An array of raw CBOR `ByteBuffer`s, one per block, in the
+    ///   order in which the peer sent them.
+    /// - Throws: `BlockFetchError.emptyBatch` if the peer sends no blocks,
+    ///   `BlockFetchError.tooManyBlocks` or `.batchTooLarge` if it sends more
+    ///   than allowed, or a `ProtocolError` on protocol violations.
     public func fetch(from startPoint: Point, to endPoint: Point) async throws -> [ByteBuffer] {
-        let driver = makeDriver()
+        let limits = demux.config.fetchLimits
+        return try await session().exchange { [logger] driver, caller in
+            try await Self.fetch(
+                from: startPoint, to: endPoint, limits: limits,
+                driver: driver, caller: caller, logger: logger)
+        }
+    }
+
+    // MARK: - Private
+
+    private static func fetch(
+        from startPoint: Point,
+        to endPoint: Point,
+        limits: FetchLimits,
+        driver: ProtocolDriver<BlockFetchCodec>,
+        caller: ProtocolSession<BlockFetchCodec>.Caller,
+        logger: Logger
+    ) async throws -> [ByteBuffer] {
         let start  = DispatchTime.now()
+        let maxBlocks = min(limits.maxBlocks, blockCountBound(from: startPoint, to: endPoint))
 
         logger.debug("BlockFetch: requesting range", metadata: [
             "from": "\(startPoint)",
@@ -92,6 +120,8 @@ public struct BlockFetchClient: Sendable {
 
         // Collect block bodies until batchDone.
         var blocks: [ByteBuffer] = []
+        var blockCount = 0
+        var byteCount = 0
 
         while true {
             let msg = try await driver.receive { msg, state in
@@ -101,17 +131,32 @@ public struct BlockFetchClient: Sendable {
 
             switch msg {
             case .block(let body):
-                blocks.append(body)
+                blockCount += 1
+                byteCount += body.readableBytes
+                guard blockCount <= maxBlocks else {
+                    await driver.closeOnViolation()
+                    throw BlockFetchError.tooManyBlocks(limit: maxBlocks)
+                }
+                guard byteCount <= limits.maxBytes else {
+                    await driver.closeOnViolation()
+                    throw BlockFetchError.batchTooLarge(limit: limits.maxBytes)
+                }
+                // Nobody will look at the blocks of a cancelled call.
+                if caller.hasLeft { blocks = [] } else { blocks.append(body) }
 
             case .batchDone:
+                guard blockCount > 0 else {
+                    logger.warning("BlockFetch: batch without blocks")
+                    throw BlockFetchError.emptyBatch
+                }
                 logger.info("BlockFetch: batch complete", metadata: [
-                    "blockCount": "\(blocks.count)",
+                    "blockCount": "\(blockCount)",
                     "from": "\(startPoint)",
                     "to":   "\(endPoint)"
                 ])
                 CardanoMetrics
                     .counter(CardanoMetrics.blocksReceivedTotal, dimensions: [("network", "ntn")])
-                    .increment(by: blocks.count)
+                    .increment(by: blockCount)
                 CardanoMetrics
                     .timer(CardanoMetrics.blockFetchDurationSeconds)
                     .recordNanoseconds(DispatchTime.nanosecondsSince(start))
@@ -127,19 +172,27 @@ public struct BlockFetchClient: Sendable {
         }
     }
 
-    // MARK: - Private
+    /// The most blocks that the range `[start, end]` can hold.
+    ///
+    /// A slot holds one block, and at an epoch start in the Byron era an epoch
+    /// boundary block as well.
+    static func blockCountBound(from start: Point, to end: Point) -> Int {
+        if start == end { return 1 }
+        func slot(_ point: Point) -> UInt64 {
+            if case .blockPoint(let slot, _) = point { return slot }
+            return 0
+        }
+        guard slot(end) >= slot(start) else { return 0 }
+        let distance = slot(end) - slot(start)
+        let byronEpochSlots: UInt64 = 21_600
+        let bound = distance.addingReportingOverflow(distance / byronEpochSlots + 3)
+        return bound.overflow ? .max : Int(clamping: bound.partialValue)
+    }
 
-    private func makeDriver() -> ProtocolDriver<BlockFetchCodec> {
-        let stream = demux.register(protocolID: MuxSDU.ProtocolID.blockFetch)
-        return ProtocolDriver(
-            channel: channel,
-            codec: BlockFetchCodec(),
-            protocolID: MuxSDU.ProtocolID.blockFetch,
-            initialState: BlockFetchState.idle,
-            inboundStream: stream,
-            protocolName: "blockFetch",
-            logger: logger
-        )
+    private func session() -> ProtocolSession<BlockFetchCodec> {
+        demux.session(
+            protocolID: MuxSDU.ProtocolID.blockFetch, channel: channel,
+            codec: BlockFetchCodec(), idle: BlockFetchState.idle,
+            protocolName: "blockFetch", logger: logger)
     }
 }
-

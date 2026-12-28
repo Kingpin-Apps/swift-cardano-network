@@ -62,6 +62,13 @@ public enum HandshakeVersionData: Sendable {
     case nodeToNode(networkMagic: UInt32, initiatorOnly: Bool, peerSharing: UInt8?, query: Bool?)
     /// NtC: `[networkMagic, query]` (v15+) or bare `networkMagic` (v9/v14)
     case nodeToClient(networkMagic: UInt32, query: Bool = false)
+
+    /// The network that this data is for.
+    public var networkMagic: UInt32 {
+        switch self {
+        case .nodeToNode(let magic, _, _, _), .nodeToClient(let magic, _): return magic
+        }
+    }
 }
 
 // MARK: - Messages
@@ -94,6 +101,23 @@ public enum RefuseReason: Sendable {
 public struct NegotiatedVersion: Sendable {
     public let version: UInt16
     public let versionData: HandshakeVersionData
+
+    /// Check that the remote accepted something that was proposed to it.
+    ///
+    /// This finds a remote that is wrong about the protocol or the network. It
+    /// does not prove who the remote is.
+    ///
+    /// - Throws: `HandshakeError.versionNotProposed` or
+    ///   `HandshakeError.networkMagicMismatch`.
+    func validate(proposed: some Sequence<UInt16>, networkMagic: UInt32) throws {
+        guard proposed.contains(version) else {
+            throw HandshakeError.versionNotProposed(version)
+        }
+        guard versionData.networkMagic == networkMagic else {
+            throw HandshakeError.networkMagicMismatch(
+                expected: networkMagic, received: versionData.networkMagic)
+        }
+    }
 }
 
 // MARK: - Query result

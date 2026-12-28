@@ -30,10 +30,15 @@ public struct UnixSocketTransport: Sendable {
             throw TransportError.missingSocketPath
         }
 
-        let demux = DemuxHandler(logger: LoggerFactory.logger(subsystem: "mux"))
+        let demux = DemuxHandler(
+            logger: LoggerFactory.logger(subsystem: "mux"),
+            config: protocolConfig,
+            knownProtocols: MuxSDU.ProtocolID.nodeToClient
+        )
         let maxSDU = protocolConfig.ntcMaxSDUSize
 
         let channel = try await ClientBootstrap(group: group)
+            .connectTimeout(seconds: config.connectTimeoutSeconds)
             .channelInitializer { ch in
                 do {
                     try ch.pipeline.syncOperations.addHandlers([
@@ -51,7 +56,7 @@ public struct UnixSocketTransport: Sendable {
                 }
             }
             .connect(unixDomainSocketPath: socketPath)
-            .get()
+            .connectedChannel()
 
         logger.info(
             "Unix socket connection opened",
@@ -75,4 +80,6 @@ public struct UnixSocketTransport: Sendable {
 
 public enum TransportError: Error, Sendable {
     case missingSocketPath
+    /// `ConnectionConfig.connectTimeoutSeconds` is not a usable number of seconds.
+    case invalidConnectTimeout(Double)
 }

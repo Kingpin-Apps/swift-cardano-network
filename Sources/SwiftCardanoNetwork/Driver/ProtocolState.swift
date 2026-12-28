@@ -24,4 +24,17 @@ public enum ProtocolError: Error, Sendable {
     case connectionClosed
     /// The remote sent a message that is not valid in the current state.
     case invalidTransition(protocol: String, state: String, message: String)
+    /// A message is larger than the protocol state allows. The connection was closed.
+    case messageTooLarge(protocol: String, state: String, limit: Int)
+    /// The remote did not answer, or did not read what was sent, within the
+    /// time limit. The connection was closed.
+    case timeout(protocol: String, state: String, seconds: Double)
+    /// An earlier call on this protocol was cancelled or timed out, and the
+    /// remote still owes its reply. Replies carry no id, so a new request now
+    /// could get the wrong one. Try again once the reply has arrived, or open
+    /// a new connection.
+    case replyPending(protocol: String)
+    /// An earlier exchange on this protocol failed part-way, so its state is
+    /// unknown. Open a new connection to use the protocol again.
+    case protocolFailed(protocol: String, reason: String)
 }

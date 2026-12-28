@@ -50,6 +50,7 @@ public enum CardanoNode {
         group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     ) async throws -> NodeToClientConnection {
         LoggerFactory.configure(fromConnection: config.logging)
+        CardanoMetrics.configure(fromConnection: config.metrics)
         let conn = config.connection
         let proto = config.`protocol`
 
@@ -59,12 +60,14 @@ public enum CardanoNode {
             group: group
         ).connect()
 
-        let negotiated = try await HandshakeClient(
-            channel: channel,
-            demux: demux,
-            config: proto,
-            mode: .nodeToClient
-        ).negotiate(networkMagic: conn.networkMagic)
+        let negotiated = try await closingOnFailure(channel) {
+            try await HandshakeClient(
+                channel: channel,
+                demux: demux,
+                config: proto,
+                mode: .nodeToClient
+            ).negotiate(networkMagic: conn.networkMagic)
+        }
 
         return NodeToClientConnection(
             channel: channel, demux: demux, negotiatedVersion: negotiated.version)
@@ -93,6 +96,7 @@ public enum CardanoNode {
         group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     ) async throws -> NodeToNodeConnection {
         LoggerFactory.configure(fromConnection: config.logging)
+        CardanoMetrics.configure(fromConnection: config.metrics)
         let conn = config.connection
         let proto = config.`protocol`
 
@@ -102,12 +106,14 @@ public enum CardanoNode {
             group: group
         ).connect()
 
-        let negotiated = try await HandshakeClient(
-            channel: channel,
-            demux: demux,
-            config: proto,
-            mode: .nodeToNode
-        ).negotiate(networkMagic: conn.networkMagic)
+        let negotiated = try await closingOnFailure(channel) {
+            try await HandshakeClient(
+                channel: channel,
+                demux: demux,
+                config: proto,
+                mode: .nodeToNode
+            ).negotiate(networkMagic: conn.networkMagic)
+        }
 
         return NodeToNodeConnection(
             channel: channel,
@@ -134,24 +140,22 @@ public enum CardanoNode {
         group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     ) async throws -> [QueriedVersion] {
         LoggerFactory.configure(fromConnection: config.logging)
+        CardanoMetrics.configure(fromConnection: config.metrics)
         let (channel, demux) = try await TCPTransport(
             config: config.connection,
             protocolConfig: config.`protocol`,
             group: group
         ).connect()
-        do {
-            let versions = try await HandshakeClient(
+        let versions = try await closingOnFailure(channel) {
+            try await HandshakeClient(
                 channel: channel,
                 demux: demux,
                 config: config.`protocol`,
                 mode: .nodeToNode
             ).queryVersions(networkMagic: config.connection.networkMagic)
-            try? await channel.close()
-            return versions
-        } catch {
-            try? await channel.close()
-            throw error
         }
+        try? await channel.close()
+        return versions
     }
 
     /// Ask a local node which Node-to-Client versions it supports, over its
@@ -164,20 +168,31 @@ public enum CardanoNode {
         group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     ) async throws -> [QueriedVersion] {
         LoggerFactory.configure(fromConnection: config.logging)
+        CardanoMetrics.configure(fromConnection: config.metrics)
         let (channel, demux) = try await UnixSocketTransport(
             config: config.connection,
             protocolConfig: config.`protocol`,
             group: group
         ).connect()
-        do {
-            let versions = try await HandshakeClient(
+        let versions = try await closingOnFailure(channel) {
+            try await HandshakeClient(
                 channel: channel,
                 demux: demux,
                 config: config.`protocol`,
                 mode: .nodeToClient
             ).queryVersions(networkMagic: config.connection.networkMagic)
-            try? await channel.close()
-            return versions
+        }
+        try? await channel.close()
+        return versions
+    }
+
+    /// Run the handshake, and close `channel` if it fails: the caller gets only
+    /// the error, so nobody else could.
+    private static func closingOnFailure<Result: Sendable>(
+        _ channel: Channel, _ handshake: () async throws -> Result
+    ) async throws -> Result {
+        do {
+            return try await handshake()
         } catch {
             try? await channel.close()
             throw error
@@ -283,6 +298,7 @@ public enum CardanoNode {
         config: CardanoNetworkConfiguration = .init(),
         group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     ) async throws -> NodeToClientConnection {
+        CardanoMetrics.configure(fromConnection: config.metrics)
         let (channel, demux) = try await UnixSocketTransport(
             config: config.connection,
             protocolConfig: config.`protocol`,
@@ -308,6 +324,7 @@ public enum CardanoNode {
         config: CardanoNetworkConfiguration = .init(),
         group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     ) async throws -> NodeToNodeConnection {
+        CardanoMetrics.configure(fromConnection: config.metrics)
         let (channel, demux) = try await TCPTransport(
             config: config.connection,
             protocolConfig: config.`protocol`,

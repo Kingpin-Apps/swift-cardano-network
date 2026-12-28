@@ -40,5 +40,12 @@ public enum BlockFetchError: Error, Sendable {
     case unknownMessageTag(UInt64)
     case unexpectedArrayLength(Int)
     case malformedPoint(arrayLength: Int)
+    /// The peer has no blocks in the range, or sent a batch without blocks.
     case emptyBatch
+    /// The peer sent more blocks than the range can hold, or than
+    /// `FetchLimits.maxBlocks` allows. The connection was closed.
+    case tooManyBlocks(limit: Int)
+    /// The blocks are larger together than `FetchLimits.maxBytes` allows.
+    /// The connection was closed.
+    case batchTooLarge(limit: Int)
 }

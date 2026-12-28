@@ -1,4 +1,3 @@
-import Dispatch
 import Logging
 import Metrics
 import NIOCore
@@ -8,6 +7,10 @@ import NIOCore
 /// Each call to `send(_:)` enforces that the local side holds agency; each call
 /// to `receive()` enforces that the remote holds agency. Violations throw
 /// `ProtocolError.agencyViolation` or `ProtocolError.unexpectedReceive`.
+///
+/// `limits` bounds what the remote can make the driver hold or wait for. When a
+/// limit is passed the driver closes the channel, because the rest of the
+/// message can no longer be told apart from the next one.
 ///
 /// The driver is an `actor` so that all state mutations are serialised without
 /// external locking. The `AsyncStream.AsyncIterator` is wrapped in a class so
@@ -22,10 +25,10 @@ public actor ProtocolDriver<Codec: ProtocolCodec> {
 
     private(set) public var state: any ProtocolState
     private let inboundIterator: SDUIteratorBox
-    /// Bytes left over from a previous SDU that weren't consumed by the last decode.
-    /// The Ouroboros mux may coalesce multiple protocol messages in a single SDU payload;
-    /// these leftover bytes are the start of the next message.
-    private var receiveLeftover: ByteBuffer
+    private let limits: ProtocolLimits
+    /// Received bytes that are not a complete message yet, or belong to messages
+    /// that were not asked for yet: the mux may put several in one segment.
+    private var reassembler: MessageReassembler<Codec>
 
     public init(
         channel: Channel,
@@ -34,7 +37,8 @@ public actor ProtocolDriver<Codec: ProtocolCodec> {
         initialState: any ProtocolState,
         inboundStream: AsyncStream<MuxSDU>,
         protocolName: String,
-        logger: Logger
+        logger: Logger,
+        limits: ProtocolLimits = .none
     ) {
         self.channel = channel
         self.codec = codec
@@ -43,12 +47,17 @@ public actor ProtocolDriver<Codec: ProtocolCodec> {
         self.inboundIterator = SDUIteratorBox(stream: inboundStream)
         self.protocolName = protocolName
         self.logger = logger
-        self.receiveLeftover = channel.allocator.buffer(capacity: 0)
+        self.limits = limits
+        self.reassembler = MessageReassembler(codec: codec)
     }
 
     // MARK: - Send
 
     /// Send `message` to the remote. Throws if the local side does not hold agency.
+    ///
+    /// A message that is larger than one mux segment is split. If the task is
+    /// cancelled while the remote does not take the data, the channel is closed
+    /// after a short time: a message sent in part cannot be taken back.
     public func send(
         _ message: Codec.Message,
         transition: @Sendable (any ProtocolState) throws -> any ProtocolState
@@ -74,12 +83,28 @@ public actor ProtocolDriver<Codec: ProtocolCodec> {
             throw err
         }
 
-        let payload = try codec.encode(message, allocator: channel.allocator)
-        let sdu = MuxSDU(timestamp: currentTimestamp(), protocolID: protocolID, payload: payload)
-
-        try await channel.writeAndFlush(sdu).get()
-
+        // Check the transition first, so that nothing is sent when it is refused.
         let next = try transition(state)
+        let payload = try codec.encode(message, allocator: channel.allocator)
+
+        let watch = ChannelWatch(channel: channel, seconds: limits.sendSeconds)
+        defer { watch.done() }
+        do {
+            try await withTaskCancellationHandler {
+                try await channel.writeMessage(payload, protocolID: protocolID).get()
+            } onCancel: {
+                watch.cancelled()
+            }
+        } catch {
+            if watch.hasExpired {
+                throw ProtocolError.timeout(
+                    protocol: protocolName, state: String(describing: state),
+                    seconds: limits.sendSeconds ?? 0)
+            }
+            try Task.checkCancellation()
+            throw channel.isActive ? error : ProtocolError.connectionClosed
+        }
+
         logger.trace(
             "State machine transition (send)",
             metadata: [
@@ -93,6 +118,14 @@ public actor ProtocolDriver<Codec: ProtocolCodec> {
 
     // MARK: - Receive
 
+    /// Whether the remote sent data that no `receive` has returned yet.
+    var hasUnreadBytes: Bool { reassembler.hasUnreadBytes }
+
+    /// Close the channel if the limits ask for it when the remote breaks the protocol.
+    func closeOnViolation() {
+        if limits.closesOnViolation { channel.close(promise: nil) }
+    }
+
     /// Wait for the next message from the remote. Throws if the local side holds agency.
     public func receive(
         transition: @Sendable (Codec.Message, any ProtocolState) throws -> any ProtocolState
@@ -104,51 +137,22 @@ public actor ProtocolDriver<Codec: ProtocolCodec> {
             )
         }
 
-        // Accumulate SDU payloads until the CBOR message is complete.
-        // Large blocks (e.g. Conway) are segmented across multiple SDU frames
-        // by the Ouroboros mux layer and must be reassembled here.
-        //
-        // Seed with any bytes left over from the previous receive() call:
-        // the mux may coalesce multiple protocol messages into a single SDU,
-        // so we must not discard bytes that follow a successfully decoded message.
-        var accumulated = receiveLeftover
-        receiveLeftover = channel.allocator.buffer(capacity: 0)
-        let message: Codec.Message = try await {
-            while true {
-                // Only fetch a new SDU if the accumulated buffer is empty.
-                if accumulated.readableBytes == 0 {
-                    guard let sdu = await inboundIterator.next() else {
-                        try Task.checkCancellation()
-                        throw ProtocolError.connectionClosed
-                    }
-                    accumulated.writeImmutableBuffer(sdu.payload)
-                }
-                do {
-                    // codec.decode takes a value-type ByteBuffer; pass a copy so
-                    // we can measure how many bytes it consumed by diffing readerIndex.
-                    var probe = accumulated
-                    let decoded = try codec.decode(&probe)
-                    // Advance accumulated by exactly the bytes probe consumed.
-                    let consumed = probe.readerIndex - accumulated.readerIndex
-                    accumulated.moveReaderIndex(forwardBy: consumed)
-                    // Save any bytes that weren't consumed by the decode.
-                    if accumulated.readableBytes > 0 {
-                        receiveLeftover = accumulated
-                    }
-                    return decoded
-                } catch CBORError.truncated {
-                    // Incomplete CBOR — fetch the next SDU segment and append it.
-                    guard let sdu = await inboundIterator.next() else {
-                        try Task.checkCancellation()
-                        throw ProtocolError.connectionClosed
-                    }
-                    accumulated.writeImmutableBuffer(sdu.payload)
-                    continue
-                }
-            }
-        }()
+        let watch = ChannelWatch(channel: channel, seconds: limits.receiveSeconds(state))
+        defer { watch.done() }
 
-        let next = try transition(message, state)
+        let message: Codec.Message
+        let next: any ProtocolState
+        do {
+            message = try await nextMessage(watch: watch)
+            next = try transition(message, state)
+        } catch let error as MessageTooLargeError {
+            channel.close(promise: nil)
+            throw ProtocolError.messageTooLarge(
+                protocol: protocolName, state: String(describing: state), limit: error.limit)
+        } catch {
+            if !(error is CancellationError) { closeOnViolation() }
+            throw error
+        }
 
         logger.trace(
             "State machine transition (receive)",
@@ -162,10 +166,28 @@ public actor ProtocolDriver<Codec: ProtocolCodec> {
         return message
     }
 
-    // MARK: - Helpers
-
-    private func currentTimestamp() -> UInt32 {
-        UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1000)
+    /// Join segments until a message is complete.
+    ///
+    /// Large blocks (e.g. Conway) are segmented across multiple SDU frames
+    /// by the Ouroboros mux layer and must be reassembled here.
+    private func nextMessage(watch: ChannelWatch) async throws -> Codec.Message {
+        let limit = limits.maxMessageBytes(state)
+        while true {
+            // Checked for each segment, so that a backlog does not hold up
+            // a cancelled call.
+            try Task.checkCancellation()
+            if let message = try reassembler.next(limit: limit) { return message }
+            guard let sdu = await inboundIterator.next() else {
+                try Task.checkCancellation()
+                if watch.hasExpired {
+                    throw ProtocolError.timeout(
+                        protocol: protocolName, state: String(describing: state),
+                        seconds: limits.receiveSeconds(state) ?? 0)
+                }
+                throw ProtocolError.connectionClosed
+            }
+            reassembler.append(sdu.payload)
+        }
     }
 }
 

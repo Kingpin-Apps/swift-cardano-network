@@ -1,7 +1,5 @@
 import NIOCore
 import Logging
-import Metrics
-import Dispatch
 
 /// Runs the KeepAlive mini-protocol (NtN only, protocol ID 8) on a background loop.
 ///
@@ -58,115 +56,28 @@ public struct KeepAliveHandler: Sendable {
     /// `KeepAliveError.timeout` if no response arrives within `timeoutSeconds`.
     /// Returns when the `Task` is cancelled (sends `done` before returning).
     public func run() async throws {
-        let driver = makeDriver()
-        var cookie: UInt16 = 0
+        let client = KeepAliveClient(channel: channel, demux: demux, logger: logger)
 
         logger.debug("KeepAlive: loop started", metadata: [
             "intervalSeconds": "\(intervalSeconds)",
             "timeoutSeconds":  "\(timeoutSeconds)"
         ])
 
-        while !Task.isCancelled {
-            let intervalNanoseconds = UInt64(intervalSeconds * 1_000_000_000)
-            do {
-                try await Task.sleep(nanoseconds: intervalNanoseconds)
-            } catch is CancellationError {
-                // Cancelled between probes: fall through to send `done`.
-                break
+        do {
+            while !Task.isCancelled {
+                try await Task.sleep(nanoseconds: nanoseconds(fromSeconds: intervalSeconds))
+                _ = try await client.probe(timeoutSeconds: timeoutSeconds)
             }
-
-            guard !Task.isCancelled else { break }
-
-            let sentCookie = cookie
-            cookie &+= 1
-
-            logger.debug("KeepAlive: sending probe", metadata: ["cookie": "\(sentCookie)"])
-
-            let start = DispatchTime.now()
-
-            try await driver.send(.keepAlive(cookie: sentCookie)) { state in
-                guard let s = state as? KeepAliveState else { return state }
-                return try s.afterSend(.keepAlive(cookie: sentCookie))
-            }
-
-            // Wait for response with timeout
-            let response = try await withTimeout(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000)) {
-                try await driver.receive { msg, state in
-                    guard let s = state as? KeepAliveState else { return state }
-                    return try s.afterReceive(msg)
-                }
-            } onTimeout: {
-                let elapsed = DispatchTime.nanosecondsSince(start)
-                logger.error("KeepAlive: timeout", metadata: [
-                    "cookie":  "\(sentCookie)",
-                    "elapsedNs": "\(elapsed)"
-                ])
-                throw KeepAliveError.timeout(cookie: sentCookie, elapsedNanoseconds: elapsed)
-            }
-
-            guard case .keepAliveResponse(let receivedCookie) = response else {
-                throw ProtocolError.invalidTransition(
-                    protocol: "keepAlive",
-                    state: "busy",
-                    message: String(describing: response)
-                )
-            }
-
-            guard receivedCookie == sentCookie else {
-                throw KeepAliveError.cookieMismatch(sent: sentCookie, received: receivedCookie)
-            }
-
-            let elapsedNs = DispatchTime.nanosecondsSince(start)
-
-            logger.debug("KeepAlive: response received", metadata: [
-                "cookie":    "\(sentCookie)",
-                "elapsedNs": "\(elapsedNs)"
-            ])
-
-            CardanoMetrics
-                .timer(CardanoMetrics.keepAliveRTTSeconds)
-                .recordNanoseconds(elapsedNs)
+        } catch is CancellationError {
+            // Fall through to send `done`.
+        } catch {
+            logger.error("KeepAlive: failed", metadata: ["error": "\(error)"])
+            throw error
         }
 
-        // Clean shutdown: send done (best effort; the channel may already be closing)
+        // Clean shutdown: send done (best effort; the channel may already be
+        // closing). In a task of its own, because this one is cancelled.
         logger.debug("KeepAlive: sending done")
-        try? await driver.send(.done) { state in
-            guard let s = state as? KeepAliveState else { return state }
-            return try s.afterSend(.done)
-        }
-    }
-
-    // MARK: - Private
-
-    private func makeDriver() -> ProtocolDriver<KeepAliveCodec> {
-        let stream = demux.register(protocolID: MuxSDU.ProtocolID.keepAlive)
-        return ProtocolDriver(
-            channel: channel,
-            codec: KeepAliveCodec(),
-            protocolID: MuxSDU.ProtocolID.keepAlive,
-            initialState: KeepAliveState.idle,
-            inboundStream: stream,
-            protocolName: "keepAlive",
-            logger: logger
-        )
-    }
-
-    /// Run `body` with a deadline; call `onTimeout` and throw if it doesn't complete in time.
-    private func withTimeout<T: Sendable>(
-        nanoseconds: UInt64,
-        body: @escaping @Sendable () async throws -> T,
-        onTimeout: @escaping @Sendable () throws -> T
-    ) async throws -> T {
-        return try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await body() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: nanoseconds)
-                return try onTimeout()
-            }
-            let first = try await group.next()!
-            group.cancelAll()
-            return first
-        }
+        await Task { await runWithin(seconds: 1) { await client.done() } }.value
     }
 }
-

@@ -49,8 +49,14 @@ public struct ReqRespClient<Request: Sendable, Response: Sendable>: Sendable {
     ///
     /// State transitions: `idle → busy → idle`.
     public func request(_ request: Request) async throws -> Response {
-        let driver = makeDriver()
+        try await session().exchange { [logger] driver, _ in
+            try await Self.request(request, driver: driver, logger: logger)
+        }
+    }
 
+    private static func request(
+        _ request: Request, driver: ProtocolDriver<ReqRespCodec<Request, Response>>, logger: Logger
+    ) async throws -> Response {
         logger.debug("ReqResp: sending request")
         try await driver.send(.request(request)) { state in
             guard let s = state as? ReqRespState else { return state }
@@ -79,26 +85,21 @@ public struct ReqRespClient<Request: Sendable, Response: Sendable>: Sendable {
     ///
     /// Must be called while the local side holds agency (state `idle`).
     public func done() async throws {
-        let driver = makeDriver()
         logger.debug("ReqResp: sending done")
-        try await driver.send(.done) { state in
-            guard let s = state as? ReqRespState else { return state }
-            return try s.afterSend(ReqRespMessage<Request, Response>.done)
+        try await session().exchange { driver, _ in
+            try await driver.send(.done) { state in
+                guard let s = state as? ReqRespState else { return state }
+                return try s.afterSend(ReqRespMessage<Request, Response>.done)
+            }
         }
     }
 
     // MARK: - Private
 
-    private func makeDriver() -> ProtocolDriver<ReqRespCodec<Request, Response>> {
-        let stream = demux.register(protocolID: MuxSDU.ProtocolID.reqResp)
-        return ProtocolDriver(
-            channel: channel,
-            codec: codec,
-            protocolID: MuxSDU.ProtocolID.reqResp,
-            initialState: ReqRespState.idle,
-            inboundStream: stream,
-            protocolName: "reqResp",
-            logger: logger
-        )
+    private func session() -> ProtocolSession<ReqRespCodec<Request, Response>> {
+        demux.session(
+            protocolID: MuxSDU.ProtocolID.reqResp, channel: channel,
+            codec: codec, idle: ReqRespState.idle,
+            protocolName: "reqResp", logger: logger)
     }
 }

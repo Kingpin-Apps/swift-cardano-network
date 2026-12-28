@@ -9,7 +9,9 @@ import NIOCore
 /// A KeepAlive probe loop is automatically started on construction and runs in
 /// the background until `close()` is called. If a probe fails (the peer stops
 /// answering), the connection is closed so that open streams end with an
-/// error instead of waiting forever. Set
+/// error instead of waiting forever. The loop only looks at KeepAlive replies.
+/// The other protocols have their own time limits, in
+/// `ProtocolConfig.replyTimeLimits`. Set
 /// `ProtocolConfig.keepAliveIntervalSeconds` to `0` to turn the loop off, and
 /// call `keepAlive(timeoutSeconds:)` to time a single probe.
 ///
@@ -147,7 +149,7 @@ public struct NodeToNodeConnection: Sendable {
             let logger = LoggerFactory.logger(subsystem: "keepalive")
             do {
                 while !Task.isCancelled {
-                    try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                    try await Task.sleep(nanoseconds: nanoseconds(fromSeconds: interval))
                     _ = try await client.probe(timeoutSeconds: timeout)
                 }
             } catch is CancellationError {
@@ -171,7 +173,9 @@ public struct NodeToNodeConnection: Sendable {
     /// - Parameter timeoutSeconds: How long to wait for the response.
     ///   Defaults to `ProtocolConfig.keepAliveTimeoutSeconds`.
     /// - Throws: `KeepAliveError.timeout` if the peer does not answer in time,
-    ///   `KeepAliveError.cookieMismatch` on a wrong echo, or
+    ///   `KeepAliveError.cookieMismatch` on a wrong echo,
+    ///   `ProtocolError.replyPending` while the response to an earlier probe is
+    ///   still missing, or
     ///   `KeepAliveUnavailableError` for a connection created without
     ///   KeepAlive.
     public func keepAlive(timeoutSeconds: Double? = nil) async throws -> Duration {
@@ -194,9 +198,12 @@ public struct NodeToNodeConnection: Sendable {
     /// version is available).
     ///
     /// To make outbound peer-sharing requests succeed against a real
-    /// `cardano-node`, set `config.protocol.peerSharing = 1` in the
+    /// `cardano-node`, set `config.protocol.peerSharing = 1` and
+    /// `config.protocol.initiatorOnly = false` in the
     /// `CardanoNetworkConfiguration` before calling `connectToNode` so the
-    /// remote sees the local side advertising willingness.
+    /// remote sees the local side advertising willingness. The remote may then
+    /// also start protocols of its own, which ends the connection, because it
+    /// runs no responders: use such a connection for the request only.
     public func peerSharing() throws -> PeerSharingClient {
         guard let negotiated = negotiatedVersion else {
             throw PeerSharingError.unsupported(version: 0, peerSharingFlag: nil)
@@ -214,18 +221,15 @@ public struct NodeToNodeConnection: Sendable {
     ///
     /// Cancels the KeepAlive probe loop (if running), sends KeepAlive
     /// `MsgDone` when the protocol is idle, and then closes the NIO channel.
-    /// Safe to call multiple times.
+    /// Always ends within about a second, also when the peer does not read, and
+    /// ends every open call and stream. Safe to call multiple times.
     public func close() async {
         _keepAliveTask?.cancel()
         if let keepAliveClient, channel.isActive {
             // Tell the peer we are done with KeepAlive, but never let a slow
-            // peer hold up the close.
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { await keepAliveClient.done() }
-                group.addTask { try? await Task.sleep(nanoseconds: 1_000_000_000) }
-                await group.next()
-                group.cancelAll()
-            }
+            // peer hold up the close: a blocked write ends only when the
+            // channel is closed.
+            await runWithin(seconds: 1) { await keepAliveClient.done() }
         }
         try? await channel.close()
     }

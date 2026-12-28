@@ -101,9 +101,17 @@ public struct PeerSharingClient: Sendable {
     /// - Returns: The peers the server chose to share. May be empty.
     /// - Throws: `PeerSharingError.tooManyPeers` if the server returned more
     ///   peers than `amount`, or any `ProtocolError` on protocol violations.
+    ///   `ProtocolError.replyPending` while the reply to an earlier, cancelled
+    ///   request is still owed.
     public func request(amount: UInt8) async throws -> [PeerAddress] {
-        let driver = makeDriver()
+        try await session().exchange { [logger] driver, _ in
+            try await Self.request(amount: amount, driver: driver, logger: logger)
+        }
+    }
 
+    private static func request(
+        amount: UInt8, driver: ProtocolDriver<PeerSharingCodec>, logger: Logger
+    ) async throws -> [PeerAddress] {
         logger.debug("PeerSharing: requesting peers", metadata: ["amount": "\(amount)"])
 
         try await driver.send(.shareRequest(amount: amount)) { state in
@@ -151,26 +159,21 @@ public struct PeerSharingClient: Sendable {
 
     /// Send `MsgDone` to terminate the protocol cleanly.
     public func done() async throws {
-        let driver = makeDriver()
         logger.debug("PeerSharing: sending done")
-        try await driver.send(.done) { state in
-            guard let s = state as? PeerSharingState else { return state }
-            return try s.afterSend(.done)
+        try await session().exchange { driver, _ in
+            try await driver.send(.done) { state in
+                guard let s = state as? PeerSharingState else { return state }
+                return try s.afterSend(.done)
+            }
         }
     }
 
     // MARK: - Private
 
-    private func makeDriver() -> ProtocolDriver<PeerSharingCodec> {
-        let stream = demux.register(protocolID: MuxSDU.ProtocolID.peerSharing)
-        return ProtocolDriver(
-            channel: channel,
-            codec: PeerSharingCodec(),
-            protocolID: MuxSDU.ProtocolID.peerSharing,
-            initialState: PeerSharingState.idle,
-            inboundStream: stream,
-            protocolName: "peerSharing",
-            logger: logger
-        )
+    private func session() -> ProtocolSession<PeerSharingCodec> {
+        demux.session(
+            protocolID: MuxSDU.ProtocolID.peerSharing, channel: channel,
+            codec: PeerSharingCodec(), idle: PeerSharingState.idle,
+            protocolName: "peerSharing", logger: logger)
     }
 }

@@ -32,16 +32,29 @@ public struct ProtocolConfig: Codable, Sendable {
     /// A client can still issue outbound `MsgShareRequest` calls regardless
     /// of its own advertised value, but the **remote** peer must advertise
     /// `1` for it to run a peer-sharing server.
+    ///
+    /// Sent as `0` while `initiatorOnly` is `true`, as upstream does.
     public var peerSharing: UInt8 = 0
     /// Diffusion mode advertised in the NtN handshake.
     ///
-    /// - `false` (default) — `InitiatorAndResponder`: the connection may be
-    ///   used in both directions.
-    /// - `true` — `InitiatorOnly`: the remote must not start mini-protocols
-    ///   towards us. Right for clients that only query a node (no responder
-    ///   side). Upstream nodes also disable peer sharing with InitiatorOnly
-    ///   peers from v13.
-    public var initiatorOnly: Bool = false
+    /// - `true` (default) — `InitiatorOnly`: the remote must not start
+    ///   mini-protocols towards us. Right for this library's clients, which
+    ///   run no responder side. Upstream nodes also disable peer sharing with
+    ///   InitiatorOnly peers from v13.
+    /// - `false` — `InitiatorAndResponder`: the connection may be used in both
+    ///   directions. A relay may then start its own protocols on it. Nothing
+    ///   answers them on a `NodeToNodeConnection`, which is closed when that
+    ///   happens. Needed, together with `peerSharing = 1`, to ask a node for
+    ///   peers with `NodeToNodeConnection.peerSharing()`.
+    public var initiatorOnly: Bool = true
+    /// Largest message accepted in each protocol state.
+    public var messageSizeLimits = MessageSizeLimits()
+    /// Time limits for NtN peers.
+    public var replyTimeLimits = ReplyTimeLimits()
+    /// Limits on received data that no client has read yet.
+    public var inboundQueueLimits = InboundQueueLimits()
+    /// Limits on the result of one BlockFetch call.
+    public var fetchLimits = FetchLimits()
 
     public init() {}
 
@@ -56,6 +69,10 @@ public struct ProtocolConfig: Codable, Sendable {
         case keepAliveTimeoutSeconds
         case peerSharing
         case initiatorOnly
+        case messageSizeLimits
+        case replyTimeLimits
+        case inboundQueueLimits
+        case fetchLimits
     }
 
     public init(from decoder: Decoder) throws {
@@ -73,6 +90,16 @@ public struct ProtocolConfig: Codable, Sendable {
         }
         if let v = try c.decodeIfPresent(UInt8.self, forKey: .peerSharing) { value.peerSharing = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .initiatorOnly) { value.initiatorOnly = v }
+        if let v = try c.decodeIfPresent(MessageSizeLimits.self, forKey: .messageSizeLimits) {
+            value.messageSizeLimits = v
+        }
+        if let v = try c.decodeIfPresent(ReplyTimeLimits.self, forKey: .replyTimeLimits) {
+            value.replyTimeLimits = v
+        }
+        if let v = try c.decodeIfPresent(InboundQueueLimits.self, forKey: .inboundQueueLimits) {
+            value.inboundQueueLimits = v
+        }
+        if let v = try c.decodeIfPresent(FetchLimits.self, forKey: .fetchLimits) { value.fetchLimits = v }
         self = value
     }
 }

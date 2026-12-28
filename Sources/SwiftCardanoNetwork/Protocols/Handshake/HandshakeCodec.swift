@@ -469,4 +469,8 @@ public enum HandshakeError: Error, Sendable {
     /// Server sent msgQueryReply (tag 3) in answer to a normal proposal.
     /// Use `HandshakeClient.queryVersions(networkMagic:)` to ask for the table.
     case queryReplyReceived
+    /// The remote accepted a version that was not proposed.
+    case versionNotProposed(UInt16)
+    /// The remote accepted a version for another network.
+    case networkMagicMismatch(expected: UInt32, received: UInt32)
 }

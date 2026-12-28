@@ -331,4 +331,8 @@ public enum ChainSyncError: Error, Sendable {
     case malformedTip(arrayLength: Int)
     case malformedBlock(arrayLength: Int)
     case intersectionNotFound(Tip)
+    /// The peer answered `FindIntersect` with a point that was not offered.
+    case unexpectedIntersection(Point)
+    /// A newer `follow` on the same connection took over the protocol.
+    case followReplaced
 }

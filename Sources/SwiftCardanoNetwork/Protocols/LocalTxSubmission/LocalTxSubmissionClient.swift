@@ -20,9 +20,9 @@ import Metrics
 /// }
 /// ```
 ///
-/// Each call to `submit` creates a fresh `ProtocolDriver` on a new inbound stream
-/// registered with the demultiplexer. The protocol always returns to `Idle` after
-/// a single submit/response exchange, so multiple sequential calls are safe.
+/// All clients of one connection share the protocol's state, and submissions run
+/// one at a time in the order of the calls: the node answers in order, and its
+/// verdicts do not say which transaction they are about.
 public struct LocalTxSubmissionClient: Sendable {
 
     private let channel: Channel
@@ -45,11 +45,23 @@ public struct LocalTxSubmissionClient: Sendable {
     ///
     /// Returns normally when the node accepts the transaction.
     ///
+    /// Cancelling the call does not take the transaction back: the node may
+    /// have it already, and may still accept it. Until the node has answered,
+    /// further calls throw `ProtocolError.replyPending`.
+    ///
     /// - Throws: `LocalTxSubmissionError.rejected(_:)` if the node rejected the
     ///   transaction, or a `ProtocolError` on protocol violations.
     public func submit(_ tx: RawTransaction) async throws {
-        let driver = makeDriver()
+        try await session().exchange { [logger] driver, _ in
+            try await Self.submit(tx, driver: driver, logger: logger)
+        }
+    }
 
+    // MARK: - Private
+
+    private static func submit(
+        _ tx: RawTransaction, driver: ProtocolDriver<LocalTxSubmissionCodec>, logger: Logger
+    ) async throws {
         logger.debug("LocalTxSubmission: submitting tx", metadata: [
             "era":   "\(tx.era)",
             "bytes": "\(tx.rawCBOR.readableBytes)"
@@ -93,18 +105,10 @@ public struct LocalTxSubmissionClient: Sendable {
         }
     }
 
-    // MARK: - Private
-
-    private func makeDriver() -> ProtocolDriver<LocalTxSubmissionCodec> {
-        let stream = demux.register(protocolID: MuxSDU.ProtocolID.localTxSubmission)
-        return ProtocolDriver(
-            channel: channel,
-            codec: LocalTxSubmissionCodec(),
-            protocolID: MuxSDU.ProtocolID.localTxSubmission,
-            initialState: LocalTxSubmissionState.idle,
-            inboundStream: stream,
-            protocolName: "localTxSubmission",
-            logger: logger
-        )
+    private func session() -> ProtocolSession<LocalTxSubmissionCodec> {
+        demux.session(
+            protocolID: MuxSDU.ProtocolID.localTxSubmission, channel: channel,
+            codec: LocalTxSubmissionCodec(), idle: LocalTxSubmissionState.idle,
+            protocolName: "localTxSubmission", logger: logger)
     }
 }

@@ -30,11 +30,14 @@ public struct TCPTransport: Sendable {
     /// Connect to `config.host:config.port` and return the live channel + demux handler.
     public func connect() async throws -> (Channel, DemuxHandler) {
         let demux = DemuxHandler(
-            logger: LoggerFactory.logger(subsystem: "mux")
+            logger: LoggerFactory.logger(subsystem: "mux"),
+            config: protocolConfig,
+            knownProtocols: MuxSDU.ProtocolID.nodeToNode
         )
         let maxSDU = protocolConfig.ntnMaxSDUSize
 
         let channel = try await ClientBootstrap(group: group)
+            .connectTimeout(seconds: config.connectTimeoutSeconds)
             .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
             .channelInitializer { ch in
                 do {
@@ -53,7 +56,7 @@ public struct TCPTransport: Sendable {
                 }
             }
             .connect(host: config.host, port: config.port)
-            .get()
+            .connectedChannel()
 
         logger.info("TCP connection opened", metadata: [
             "host": "\(config.host)",

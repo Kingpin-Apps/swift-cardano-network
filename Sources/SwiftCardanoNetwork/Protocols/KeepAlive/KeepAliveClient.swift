@@ -1,96 +1,71 @@
 import NIOCore
 import Logging
 import Metrics
-import Dispatch
 
 /// The single KeepAlive (protocol 8) client of an NtN connection.
 ///
 /// Both the background probe loop and one-off `NodeToNodeConnection.keepAlive()`
-/// calls go through this actor. Probes run one at a time: a second caller
+/// calls go through this type. Probes run one at a time: a second caller
 /// waits for the first to finish, because the protocol allows only one
 /// outstanding `MsgKeepAlive`.
-actor KeepAliveClient {
+struct KeepAliveClient: Sendable {
 
-    private let driver: ProtocolDriver<KeepAliveCodec>
+    private let session: ProtocolSession<KeepAliveCodec>
     private let logger: Logger
-    private var cookie: UInt16 = 0
-
-    /// Set once a probe has failed. The protocol state is then unknown, so
-    /// later probes fail fast instead of tripping an agency violation.
-    private var failure: (any Error)?
-
-    private var busy = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private let nextCookie = Locked(UInt16(0))
 
     init(channel: Channel, demux: DemuxHandler, logger: Logger = LoggerFactory.logger(subsystem: "keepalive")) {
-        let stream = demux.register(protocolID: MuxSDU.ProtocolID.keepAlive)
-        self.driver = ProtocolDriver(
-            channel: channel,
-            codec: KeepAliveCodec(),
-            protocolID: MuxSDU.ProtocolID.keepAlive,
-            initialState: KeepAliveState.idle,
-            inboundStream: stream,
-            protocolName: "keepAlive",
-            logger: logger
-        )
+        self.session = demux.session(
+            protocolID: MuxSDU.ProtocolID.keepAlive, channel: channel,
+            codec: KeepAliveCodec(), idle: KeepAliveState.idle,
+            protocolName: "keepAlive", logger: logger)
         self.logger = logger
     }
 
     /// Send one `MsgKeepAlive` and wait for the matching response.
     ///
+    /// The time limit covers sending the probe as well: a peer that stopped
+    /// reading holds up the write.
+    ///
     /// - Returns: The round-trip time.
     /// - Throws: `KeepAliveError.timeout` if no response arrives within
-    ///   `timeoutSeconds`, `KeepAliveError.cookieMismatch` on a wrong echo, or
-    ///   the earlier failure if a previous probe already failed.
+    ///   `timeoutSeconds`, `ProtocolError.replyPending` for a probe after that
+    ///   while the response is still missing, or `KeepAliveError.cookieMismatch`
+    ///   on a wrong echo, which also closes the connection.
     func probe(timeoutSeconds: Double) async throws -> Duration {
-        await acquire()
-        defer { release() }
-        if let failure { throw failure }
+        let cookie = nextCookie.withLock { next in
+            defer { next &+= 1 }
+            return next
+        }
+        let timeout = KeepAliveError.timeout(
+            cookie: cookie,
+            elapsedNanoseconds: Int64(clamping: nanoseconds(fromSeconds: timeoutSeconds)))
 
-        let sentCookie = cookie
-        cookie &+= 1
-        let clock = ContinuousClock()
-        let start = clock.now
-        let driver = self.driver
-
-        do {
-            try await driver.send(.keepAlive(cookie: sentCookie)) { state in
+        let rtt = try await session.exchange(timeout: (timeoutSeconds, timeout)) { driver, _ in
+            let clock = ContinuousClock()
+            let start = clock.now
+            try await driver.send(.keepAlive(cookie: cookie)) { state in
                 guard let s = state as? KeepAliveState else { return state }
-                return try s.afterSend(.keepAlive(cookie: sentCookie))
+                return try s.afterSend(.keepAlive(cookie: cookie))
             }
-
-            let response = try await withThrowingTaskGroup(of: KeepAliveMessage.self) { group in
-                group.addTask {
-                    try await driver.receive { msg, state in
-                        guard let s = state as? KeepAliveState else { return state }
-                        return try s.afterReceive(msg)
-                    }
-                }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                    let elapsed = start.duration(to: clock.now)
-                    throw KeepAliveError.timeout(cookie: sentCookie, elapsedNanoseconds: elapsed.nanoseconds)
-                }
-                defer { group.cancelAll() }
-                return try await group.next()!
+            let response = try await driver.receive { msg, state in
+                guard let s = state as? KeepAliveState else { return state }
+                return try s.afterReceive(msg)
             }
-
             guard case .keepAliveResponse(let receivedCookie) = response else {
                 throw ProtocolError.invalidTransition(
                     protocol: "keepAlive", state: "busy", message: String(describing: response)
                 )
             }
-            guard receivedCookie == sentCookie else {
-                throw KeepAliveError.cookieMismatch(sent: sentCookie, received: receivedCookie)
+            guard receivedCookie == cookie else {
+                await driver.closeOnViolation()
+                throw KeepAliveError.cookieMismatch(sent: cookie, received: receivedCookie)
             }
-        } catch {
-            if !(error is CancellationError) { failure = error }
-            throw error
+            return start.duration(to: clock.now)
         }
 
-        let rtt = start.duration(to: clock.now)
         logger.debug("KeepAlive: response received", metadata: [
-            "cookie": "\(sentCookie)",
+            "cookie": "\(cookie)",
             "elapsedNs": "\(rtt.nanoseconds)"
         ])
         CardanoMetrics
@@ -101,30 +76,11 @@ actor KeepAliveClient {
 
     /// Send `MsgDone` if the protocol is idle. Best effort, used on close.
     func done() async {
-        await acquire()
-        defer { release() }
-        guard failure == nil else { return }
-        try? await driver.send(.done) { state in
-            guard let s = state as? KeepAliveState else { return state }
-            return try s.afterSend(.done)
-        }
-    }
-
-    // MARK: - One probe at a time
-
-    private func acquire() async {
-        if busy {
-            await withCheckedContinuation { waiters.append($0) }
-        } else {
-            busy = true
-        }
-    }
-
-    private func release() {
-        if waiters.isEmpty {
-            busy = false
-        } else {
-            waiters.removeFirst().resume()
+        try? await session.exchange { driver, _ in
+            try await driver.send(.done) { state in
+                guard let s = state as? KeepAliveState else { return state }
+                return try s.afterSend(.done)
+            }
         }
     }
 }

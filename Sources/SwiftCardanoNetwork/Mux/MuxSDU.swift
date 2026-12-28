@@ -20,6 +20,9 @@ public struct MuxSDU: @unchecked Sendable {
     /// Raw 16-bit field: top bit = mode, lower 15 bits = protocol number.
     public let protocolID: UInt16
     /// Number of bytes in `payload`.
+    ///
+    /// A payload above 65,535 bytes does not fit in one segment. This then
+    /// holds 65,535, and `MuxFrameEncoder` refuses to write the segment.
     public let payloadLength: UInt16
     /// The protocol-specific CBOR payload.
     public var payload: ByteBuffer
@@ -27,7 +30,7 @@ public struct MuxSDU: @unchecked Sendable {
     public init(timestamp: UInt32, protocolID: UInt16, payload: ByteBuffer) {
         self.timestamp = timestamp
         self.protocolID = protocolID
-        self.payloadLength = UInt16(payload.readableBytes)
+        self.payloadLength = UInt16(clamping: payload.readableBytes)
         self.payload = payload
     }
 
@@ -59,5 +62,14 @@ public extension MuxSDU {
         // mini-protocol namespace so they cannot collide with production IDs.
         public static let pingPong:           UInt16 = 0x7FFE
         public static let reqResp:            UInt16 = 0x7FFD
+
+        /// The protocols that a node-to-node connection may carry.
+        static let nodeToNode: Set<UInt16> = [
+            handshake, chainSync, blockFetch, txSubmission2, keepAlive, peerSharing, pingPong, reqResp,
+        ]
+        /// The protocols that a node-to-client connection may carry.
+        static let nodeToClient: Set<UInt16> = [
+            handshake, ntcChainSync, localTxSubmission, localStateQuery, localTxMonitor, pingPong, reqResp,
+        ]
     }
 }

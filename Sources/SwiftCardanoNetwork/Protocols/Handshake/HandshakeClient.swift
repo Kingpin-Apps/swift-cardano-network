@@ -9,6 +9,9 @@ import Metrics
 /// let client = HandshakeClient(channel: channel, demux: demux, config: config, mode: .nodeToClient)
 /// let version = try await client.negotiate()
 /// ```
+///
+/// A node-to-node peer must answer within `ReplyTimeLimits.handshakeSeconds`.
+/// When the handshake fails, close the channel: it cannot be used any more.
 public struct HandshakeClient: Sendable {
     private let channel: Channel
     private let demux: DemuxHandler
@@ -44,7 +47,8 @@ public struct HandshakeClient: Sendable {
             initialState: HandshakeState.start,
             inboundStream: stream,
             protocolName: "handshake",
-            logger: logger
+            logger: logger,
+            limits: limits
         )
 
         let versions = Self.versionMap(config: config, mode: mode, networkMagic: networkMagic)
@@ -70,6 +74,16 @@ public struct HandshakeClient: Sendable {
 
         switch response {
         case .acceptVersion(let version, let vd):
+            let negotiated = NegotiatedVersion(version: version, versionData: vd)
+            do {
+                try negotiated.validate(proposed: versions.keys, networkMagic: networkMagic)
+            } catch {
+                logger.error("Handshake answer does not match the proposal", metadata: ["error": "\(error)"])
+                CardanoMetrics
+                    .counter(CardanoMetrics.handshakeTotal, dimensions: [("network", networkLabel), ("result", "invalid")])
+                    .increment()
+                throw error
+            }
             logger.info("Handshake accepted", metadata: [
                 "version": "\(version)",
                 "networkMagic": "\(networkMagic)"
@@ -77,7 +91,7 @@ public struct HandshakeClient: Sendable {
             CardanoMetrics
                 .counter(CardanoMetrics.handshakeTotal, dimensions: [("network", networkLabel), ("result", "accepted")])
                 .increment()
-            return NegotiatedVersion(version: version, versionData: vd)
+            return negotiated
 
         case .refuse(let reason):
             logger.error("Handshake refused", metadata: [
@@ -118,7 +132,8 @@ public struct HandshakeClient: Sendable {
             initialState: HandshakeState.start,
             inboundStream: stream,
             protocolName: "handshake",
-            logger: logger
+            logger: logger,
+            limits: limits
         )
 
         let versions = Self.versionMap(config: config, mode: mode, networkMagic: networkMagic, query: true)
@@ -142,6 +157,8 @@ public struct HandshakeClient: Sendable {
         case .queryReply(let table):
             return table
         case .acceptVersion(let version, let vd, let peras):
+            try NegotiatedVersion(version: version, versionData: vd)
+                .validate(proposed: versions.keys, networkMagic: networkMagic)
             return [QueriedVersion(version: version, versionData: vd, perasSupport: peras)]
         case .refuse(let reason):
             throw HandshakeError.refused(reason)
@@ -151,6 +168,12 @@ public struct HandshakeClient: Sendable {
     }
 
     // MARK: - Helpers
+
+    private var limits: ProtocolLimits {
+        mode == .nodeToNode
+            ? .limits(protocolID: MuxSDU.ProtocolID.handshake, config: config)
+            : .localHandshake(config: config)
+    }
 
     private var networkLabel: String { mode == .nodeToNode ? "ntn" : "ntc" }
 
@@ -162,7 +185,7 @@ public struct HandshakeClient: Sendable {
         query: Bool = false
     ) -> [UInt16: HandshakeVersionData] {
         let versions = mode == .nodeToNode ? config.ntnVersions : config.ntcVersions
-        return Dictionary(uniqueKeysWithValues: versions.map { v in
+        return Dictionary(versions.map { v in
             switch mode {
             case .nodeToNode:
                 // Upstream disables peer sharing for InitiatorOnly peers (v13+).
@@ -179,7 +202,7 @@ public struct HandshakeClient: Sendable {
             case .nodeToClient:
                 return (v, HandshakeVersionData.nodeToClient(networkMagic: networkMagic, query: query))
             }
-        })
+        }, uniquingKeysWith: { first, _ in first })
     }
 }
 

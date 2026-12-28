@@ -259,7 +259,7 @@ actor MockCardanoNode {
         tracker: ChildChannelTracker,
         logger: Logger
     ) -> EventLoopFuture<Void> {
-        let demux = DemuxHandler(logger: logger)
+        let demux = DemuxHandler(logger: logger, role: .responder)
         let handler = MockServerChannelHandler(
             config: config, demux: demux, tracker: tracker, logger: logger)
         do {

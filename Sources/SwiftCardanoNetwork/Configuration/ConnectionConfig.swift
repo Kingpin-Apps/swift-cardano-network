@@ -9,7 +9,8 @@ public struct ConnectionConfig: Codable, Sendable {
     public var port: Int = 3001
     /// Cardano network magic (mainnet: 764824073, preview: 2, preprod: 1)
     public var networkMagic: UInt32 = 764824073
-    /// Seconds to wait for a connection before timing out
+    /// Seconds to wait for a connection before timing out. Must be above 0 and
+    /// at most 86,400. The handshake has its own limit in `ReplyTimeLimits`.
     public var connectTimeoutSeconds: Double = 10.0
     /// Not used. `CardanoNode` connections never reconnect.
     @available(*, deprecated, message: "Not used: CardanoNode connections never reconnect. For reconnect with backoff, use the OutboundGovernor (ConnectionBehaviorConfig).")

@@ -43,6 +43,12 @@ public struct MuxFrameDecoder: ByteToMessageDecoder, @unchecked Sendable {
             throw MuxError.payloadTooLarge(protocolID: protoID, length: length, max: maxPayloadSize)
         }
 
+        // A segment without a payload carries nothing, but costs work to handle.
+        if length == 0 {
+            CardanoMetrics.counter(CardanoMetrics.sduDecodeErrorsTotal).increment()
+            throw MuxError.emptySegment(protocolID: protocolField & 0x7FFF)
+        }
+
         guard buffer.readableBytes >= 8 + length else { return .needMoreData }
 
         // Consume the header.

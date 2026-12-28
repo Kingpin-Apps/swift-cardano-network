@@ -311,7 +311,7 @@ import Testing
     {
         var buf = alloc.buffer(capacity: 8 + payload.count)
         buf.writeInteger(UInt32(0), endianness: .big)
-        buf.writeInteger(protocolID, endianness: .big)
+        buf.writeInteger(protocolID | 0x8000, endianness: .big)  // sent by the responder
         buf.writeInteger(UInt16(payload.count), endianness: .big)
         buf.writeBytes(payload)
         try ch.writeInbound(buf)
