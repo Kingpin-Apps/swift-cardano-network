@@ -4,6 +4,25 @@ import SwiftCardanoCore
 
 extension RawBlock {
 
+    /// Makes the value for a full block, which is sent as `[tag, block]`.
+    ///
+    /// The tag of a full block is not the era index that headers have: 0 is a Byron
+    /// epoch boundary block, 1 a Byron main block, and 2 (Shelley) to 7 (Conway) are
+    /// one higher than the index.
+    ///
+    /// - Parameters:
+    ///   - tag: The first element.
+    ///   - block: The bytes of the second element.
+    ///   - tagged: The bytes of the whole array. A Byron block keeps them, because
+    ///     only the tag tells the two kinds of Byron block apart.
+    init(blockTag tag: UInt64, block: ByteBuffer, tagged: ByteBuffer) throws {
+        switch tag {
+        case 0, 1:  self.init(era: 0, rawCBOR: tagged)
+        case 2...7: self.init(era: tag - 1, rawCBOR: block)
+        default:    throw RawBlockError.unknownBlockTag(tag)
+        }
+    }
+
     /// Decode this raw CBOR block into a fully-typed SwiftCardanoCore `Block`.
     ///
     /// Use this on an **NtC** connection, which delivers full Shelley+ block bodies
@@ -21,7 +40,9 @@ extension RawBlock {
     ///
     /// Works for all eras including Byron. The `era` field on `RawBlock` is used
     /// to dispatch to the correct decoder; `rawCBOR` must contain the unwrapped
-    /// block bytes (tag-24 already stripped by the codec).
+    /// block bytes (tag-24 already stripped by the codec). For Byron these are the
+    /// bytes of `[tag, block]`, where the tag is 0 for an epoch boundary block and
+    /// 1 for a main block.
     ///
     /// - Throws: `CardanoCoreError.deserializeError` if the bytes cannot be parsed.
     public func decodeEra() throws -> EraBlock {
@@ -58,4 +79,12 @@ extension RawBlock {
     public func decodeEraHeader() throws -> EraBlockHeader {
         return try EraBlockHeader(rawBlock: self)
     }
+}
+
+// MARK: - Errors
+
+/// Errors raised when reading a full block.
+public enum RawBlockError: Error, Sendable, Equatable {
+    /// The tag of a full block was not one of 0 (Byron) to 7 (Conway).
+    case unknownBlockTag(UInt64)
 }

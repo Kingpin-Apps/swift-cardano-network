@@ -18,13 +18,10 @@ import Testing
     // bcurr      = map(0)    → 0xA0
     // epochState = array(4) [accountState, ledgerState, snapshots, nonMyopic]
     //   accountState = array(2) [uint(1), uint(2)]  → 0x82 0x01 0x02
-    //   ledgerState  = array(2) [utxoState, certState]
+    //   ledgerState  = array(2) [certState, utxoState]
     //     utxoState = array(5) [map(0), uint(0), uint(0), array(0), array(0)]
     //               → 0x85 0xA0 0x00 0x00 0x80 0x80
-    //     certState = array(0) → 0x80
-    //     → 0x82 0x85 0xA0 0x00 0x00 0x80 0x80 0x80
-    //   snapshots    = array(4) [array(0), array(0), array(0), uint(0)]
-    //               → 0x84 0x80 0x80 0x80 0x00
+    //   snapshots    = array(4) [mark, set, go, uint(0)], each snapshot three empty maps
     //   nonMyopic    = array(2) [map(0), uint(0)] → 0x82 0xA0 0x00
     // rewUpd     = array(0)  → 0x80
     // poolDistr  = map(0)    → 0xA0
@@ -35,8 +32,9 @@ import Testing
         0xA0,                                               // map(0)     — blocksMadeCurr
         0x84,                                               // array(4)   — epochState
           0x82, 0x01, 0x02,                                 //   accountState [1, 2]
-          0x82, 0x85, 0xA0, 0x00, 0x00, 0x80, 0x80, 0x80,  //   ledgerState
-          0x84, 0x80, 0x80, 0x80, 0x00,                    //   snapshots
+    ] + [0x82] + LedgerStateFixture.emptyCertStateBytes + [  // ledgerState
+          0x85, 0xA0, 0x00, 0x00, 0x80, 0x80,
+    ] + LedgerStateFixture.emptySnapshotsBytes + [  // snapshots
           0x82, 0xA0, 0x00,                                 //   nonMyopic
         0x80,                                               // array(0)   — rawPulsingRewUpdate
         0xA0,                                               // map(0)     — poolDistribution
@@ -63,10 +61,13 @@ import Testing
         let epochState = Primitive.list([
             .list([.uint(0), .uint(0)]),
             .list([
+                LedgerStateFixture.emptyCertState,
                 .list([.dict([:]), .uint(0), .uint(0), .list([]), .list([])]),
-                .list([]),
             ]),
-            .list([.list([]), .list([]), .list([]), .uint(0)]),
+            .list([
+                LedgerStateFixture.emptySnapshot, LedgerStateFixture.emptySnapshot,
+                LedgerStateFixture.emptySnapshot, .uint(0),
+            ]),
             .list([.dict([:]), .uint(0)]),
         ])
         let primitive = Primitive.list([
@@ -118,10 +119,13 @@ import Testing
         let epochState = Primitive.list([
             .list([.uint(0), .uint(0)]),
             .list([
+                LedgerStateFixture.emptyCertState,
                 .list([.dict([:]), .uint(0), .uint(0), .list([]), .list([])]),
-                .list([]),
             ]),
-            .list([.list([]), .list([]), .list([]), .uint(0)]),
+            .list([
+                LedgerStateFixture.emptySnapshot, LedgerStateFixture.emptySnapshot,
+                LedgerStateFixture.emptySnapshot, .uint(0),
+            ]),
             .list([.dict([:]), .uint(0)]),
         ])
         #expect(throws: (any Error).self) {

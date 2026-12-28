@@ -45,11 +45,7 @@ public struct PoolDistrEntry: Serializable {
         stakeDenominator = denom
         vrfKeyHash = try VrfKeyHash(from: f[2])
         if f.count >= 4 {
-            switch f[3] {
-            case .uint(let u):             absoluteStake = UInt64(u)
-            case .int(let i) where i >= 0: absoluteStake = UInt64(i)
-            default:                       absoluteStake = nil
-            }
+            absoluteStake = (f[3] == .null) ? nil : try LedgerCBOR.uint(f[3], "PoolDistrEntry absoluteStake")
         } else {
             absoluteStake = nil
         }
@@ -117,11 +113,7 @@ public struct PoolDistr: Serializable {
         let total: UInt64?
         if case .list(let outer) = primitive, outer.count >= 2 {
             mapPrimitive = outer[0]
-            switch outer[1] {
-            case .uint(let u): total = UInt64(u)
-            case .int(let i) where i >= 0: total = UInt64(i)
-            default: total = nil
-            }
+            total = try LedgerCBOR.uint(outer[1], "PoolDistr totalStake")
         } else {
             mapPrimitive = primitive
             total = nil
@@ -148,11 +140,7 @@ public struct PoolDistr: Serializable {
             let absoluteStake: UInt64?
             let vrfPrimitive: Primitive
             if elems.count >= 3 {
-                switch elems[1] {
-                case .uint(let u): absoluteStake = UInt64(u)
-                case .int(let i) where i >= 0: absoluteStake = UInt64(i)
-                default: absoluteStake = nil
-                }
+                absoluteStake = try LedgerCBOR.uint(elems[1], "PoolDistr absoluteStake")
                 vrfPrimitive = elems[2]
             } else {
                 absoluteStake = nil
@@ -189,7 +177,7 @@ public struct PoolDistr: Serializable {
             }
             dict.append((key, value))
         }
-        let map = Primitive.frozenDict(Dictionary(uniqueKeysWithValues: dict))
+        let map = Primitive.frozenDict(try LedgerCBOR.dictionary(dict))
         if let total = totalStake {
             return .list([map, .uint(UInt64(total))])
         }
@@ -205,29 +193,7 @@ public struct PoolDistr: Serializable {
     }
 
     static func rationalPair(from p: Primitive) throws -> (Int64, Int64) {
-        // swift-cardano-core decodes CBOR tag-30 (rational) as Primitive.unitInterval
-        if case .unitInterval(let ui) = p {
-            return (Int64(ui.numerator), Int64(ui.denominator))
-        }
-        // Fallback: explicit cborTag(30, [num, denom])
-        if case .cborTag(let tag) = p, tag.tag == 30 {
-            if case .list(let elems) = tag.value, elems.count == 2 {
-                return (try intValue(elems[0]), try intValue(elems[1]))
-            }
-        }
-        // Bare [num, denom] without tag
-        if case .list(let elems) = p, elems.count == 2 {
-            return (try intValue(elems[0]), try intValue(elems[1]))
-        }
-        throw LedgerStateDecodingError.unexpectedFormat("PoolDistr: unexpected rational primitive: \(p)")
-    }
-
-    static func intValue(_ p: Primitive) throws -> Int64 {
-        switch p {
-        case .int(let v): return v
-        case .uint(let v): return Int64(v)
-        default:
-            throw LedgerStateDecodingError.unexpectedFormat("PoolDistr: expected integer in rational")
-        }
+        let fraction = try LedgerCBOR.fraction(p, "PoolDistr")
+        return (fraction.numerator, fraction.denominator)
     }
 }

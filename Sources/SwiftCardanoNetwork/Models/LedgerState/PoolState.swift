@@ -36,18 +36,10 @@ public struct PoolStateEntry: Serializable {
         }
         poolOperator     = try PoolOperator(from: f[0])
         poolParams       = try PoolParams(from: f[1])
-        futurePoolParams = (try? PoolParams(from: f[2]))
-        switch f[3] {
-        case .uint(let u):              deposit = UInt64(u)
-        case .int(let i) where i >= 0:  deposit = UInt64(i)
-        default:                        deposit = 0
-        }
+        futurePoolParams = (f[2] == .null) ? nil : try PoolParams(from: f[2])
+        deposit          = try LedgerCBOR.uint(f[3], "PoolStateEntry deposit")
         if f.count >= 5 {
-            switch f[4] {
-            case .uint(let u):              retiring = UInt64(u)
-            case .int(let i) where i >= 0:  retiring = UInt64(i)
-            default:                        retiring = nil
-            }
+            retiring = (f[4] == .null) ? nil : try LedgerCBOR.uint(f[4], "PoolStateEntry retiring")
         } else {
             retiring = nil
         }
@@ -137,13 +129,18 @@ public struct PoolState: Serializable {
         let retiring = try Self.parseEpochMap(outer[2], label: "retiring")
         let deposits = try Self.parseEpochMap(outer[3], label: "deposits")
 
-        entries = current.map { (hash, params) in
+        entries = try current.map { (hash, params) in
             let op = PoolOperator(poolKeyHash: PoolKeyHash(payload: hash))
+            // Every registered pool holds a deposit, so 0 would be a wrong value.
+            guard let deposit = deposits[hash] else {
+                throw LedgerStateDecodingError.unexpectedFormat(
+                    "PoolState: no deposit for pool \(hash.map { String(format: "%02x", $0) }.joined())")
+            }
             return PoolStateEntry(
                 poolOperator: op,
                 poolParams: params,
                 futurePoolParams: future[hash],
-                deposit: deposits[hash] ?? 0,
+                deposit: deposit,
                 retiring: retiring[hash]
             )
         }
@@ -166,10 +163,10 @@ public struct PoolState: Serializable {
             deposits.append((key, .uint(UInt64(entry.deposit))))
         }
         return .list([
-            .frozenDict(Dictionary(uniqueKeysWithValues: current)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: future)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: retiring)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: deposits)),
+            .frozenDict(try LedgerCBOR.dictionary(current)),
+            .frozenDict(try LedgerCBOR.dictionary(future)),
+            .frozenDict(try LedgerCBOR.dictionary(retiring)),
+            .frozenDict(try LedgerCBOR.dictionary(deposits)),
         ])
     }
 

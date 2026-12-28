@@ -151,7 +151,7 @@ public struct FilteredDelegationsAndRewards: Serializable {
             let lovelace: UInt64
             switch value {
             case .uint(let v): lovelace = UInt64(v)
-            case .int(let v): lovelace = UInt64(v)
+            case .int(let v) where v >= 0: lovelace = UInt64(v)
             default:
                 throw LedgerStateDecodingError.unexpectedFormat("FilteredDelegationsAndRewards: reward value must be uint")
             }
@@ -169,8 +169,8 @@ public struct FilteredDelegationsAndRewards: Serializable {
             let key = try entry.credential.toPrimitive()
             return (key, .uint(UInt64(entry.lovelace)))
         }
-        let delegMap = Primitive.frozenDict(Dictionary(uniqueKeysWithValues: delegPairs))
-        let rewardMap = Primitive.frozenDict(Dictionary(uniqueKeysWithValues: rewardPairs))
+        let delegMap = Primitive.frozenDict(try LedgerCBOR.dictionary(delegPairs))
+        let rewardMap = Primitive.frozenDict(try LedgerCBOR.dictionary(rewardPairs))
         return .list([delegMap, rewardMap])
     }
 

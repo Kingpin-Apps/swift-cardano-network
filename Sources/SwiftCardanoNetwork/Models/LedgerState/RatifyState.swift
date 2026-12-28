@@ -24,7 +24,7 @@ public struct EnactCommittee: Serializable {
             throw LedgerStateDecodingError.unexpectedFormat(
                 "EnactCommittee: expected list[2], got \(primitive)")
         }
-        let pairs = Self.dictPairs(f[0])
+        let pairs = try LedgerCBOR.pairs(f[0], "EnactCommittee members")
         members = try pairs.map { (k, v) in
             let cred = try CommitteeColdCredential(from: k)
             let epoch: UInt64
@@ -46,28 +46,18 @@ public struct EnactCommittee: Serializable {
             pairs.append((try m.coldCred.toPrimitive(), .uint(UInt64(m.expiryEpoch))))
         }
         return .list([
-            .dict(Dictionary(uniqueKeysWithValues: pairs)),
+            .dict(try LedgerCBOR.dictionary(pairs)),
             try threshold.toPrimitive(),
         ])
     }
 
     static func fromStrictMaybe(_ p: Primitive) throws -> EnactCommittee? {
-        guard case .list(let items) = p else { return nil }
-        if items.isEmpty { return nil }
-        return try EnactCommittee(from: items[0])
+        try LedgerCBOR.strictMaybe(p, "EnactCommittee").map { try EnactCommittee(from: $0) }
     }
 
     static func toStrictMaybe(_ committee: EnactCommittee?) throws -> Primitive {
         guard let committee else { return .list([]) }
         return .list([try committee.toPrimitive()])
-    }
-
-    private static func dictPairs(_ p: Primitive) -> [(Primitive, Primitive)] {
-        switch p {
-        case .orderedDict(let d): return d.map { ($0.key, $0.value) }
-        case .dict(let d): return d.map { ($0.key, $0.value) }
-        default: return []
-        }
     }
 }
 
@@ -163,7 +153,7 @@ public struct EnactState: Serializable {
             try currentPParams.toPrimitive(),
             try prevPParams.toPrimitive(),
             .uint(UInt64(treasury)),
-            .dict(Dictionary(uniqueKeysWithValues: wdPairs)),
+            .dict(try LedgerCBOR.dictionary(wdPairs)),
             try prevGovActionIds.toPrimitive(),
         ])
     }
@@ -244,13 +234,11 @@ public struct RatifyState: Serializable {
 
         enactState = try EnactState(from: fields[0])
 
-        guard case .list(let enactedList) = fields[1] else {
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "RatifyState: expected list for enacted, got \(fields[1])")
-        }
-        enacted = try enactedList.map { try GovernanceProposal(from: $0) }
+        enacted = try LedgerCBOR.elements(fields[1], "RatifyState enacted")
+            .map { try GovernanceProposal(from: $0) }
 
-        expired = try Self.parseExpiredSet(fields[2])
+        expired = try LedgerCBOR.elements(fields[2], "RatifyState expired")
+            .map { try GovActionID(from: $0) }
 
         switch fields[3] {
         case .bool(let b): delayed = b
@@ -259,20 +247,6 @@ public struct RatifyState: Serializable {
             throw LedgerStateDecodingError.unexpectedFormat(
                 "RatifyState: expected bool for delayed, got \(fields[3])")
         }
-    }
-
-    private static func parseExpiredSet(_ primitive: Primitive) throws -> [GovActionID] {
-        let items: [Primitive]
-        switch primitive {
-        case .list(let l):
-            items = l
-        case .cborTag(let t) where t.tag == 258:
-            if case .list(let l) = t.value { items = l } else { items = [] }
-        default:
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "RatifyState: expected list or tag-258 set for expired, got \(primitive)")
-        }
-        return try items.map { try GovActionID(from: $0) }
     }
 
     public func toPrimitive() throws -> Primitive {

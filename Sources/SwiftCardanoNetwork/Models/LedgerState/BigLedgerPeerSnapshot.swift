@@ -1,25 +1,47 @@
 import Foundation
+import NIOCore
 import SwiftCardanoCore
 
 // MARK: - LedgerPeerRelay
 
-/// A single network relay address for a ledger peer.
+/// A network relay of a ledger peer that has an address and a port.
 ///
-/// Wire: list[3]: [uint(type), uint(port), address]
+/// Wire: list[3]: [uint(kind), uint(port), address]
+///   kind 0 — DNS hostname: address = bytes(hostname_utf8)
+///   kind 1 — IPv4 address: address = list of 4 octets
+///   kind 2 — IPv6 address: address = list of 16 octets
 ///
-/// Observed relay types on mainnet/testnet:
-///   type 0 — DNS hostname: address = bytes(hostname_utf8)
-///   type 1 — IPv4 address: address = indefiniteList([uint(b0), uint(b1), uint(b2), uint(b3)])
+/// The fourth kind, an SRV record, has no port. ``LedgerPeer/srvRelays`` has those.
 public struct LedgerPeerRelay: Sendable {
-    /// Human-readable address — DNS hostname (e.g. "relay.example.com")
-    /// or dot-notation IPv4 (e.g. "73.54.73.48").
+    /// How the relay gives its address.
+    public enum Kind: Sendable, Equatable, Hashable {
+        case dns, ipv4, ipv6
+    }
+
+    /// Human-readable address — a DNS hostname (e.g. "relay.example.com"), a
+    /// dot-notation IPv4 address (e.g. "73.54.73.48") or an IPv6 address
+    /// (e.g. "2001:db8:0:0:0:0:0:1").
     public let address: String
     /// TCP port for this relay.
     public let port: UInt16
+    /// How the relay gives its address.
+    public let kind: Kind
 
+    /// Creates a relay. The kind is read from the form of `address`.
     public init(address: String, port: UInt16) {
+        let kind: Kind
+        switch try? SocketAddress(ipAddress: address, port: Int(port)) {
+        case .v4: kind = .ipv4
+        case .v6: kind = .ipv6
+        default:  kind = .dns
+        }
+        self.init(address: address, port: port, kind: kind)
+    }
+
+    init(address: String, port: UInt16, kind: Kind) {
         self.address = address
         self.port = port
+        self.kind = kind
     }
 }
 
@@ -45,11 +67,23 @@ public struct LedgerPeer: Sendable {
     public let relativeStake: UnitInterval
     /// Network relay addresses for this pool.
     public let relays: [LedgerPeerRelay]
+    /// Domain names of this pool's SRV relays. The SRV record gives the port.
+    public let srvRelays: [String]
+    /// Relays of a kind this library does not know, as the node sent them.
+    public let unknownRelays: [Primitive]
 
-    public init(accumulatedRelativeStake: UnitInterval, relativeStake: UnitInterval, relays: [LedgerPeerRelay]) {
+    public init(
+        accumulatedRelativeStake: UnitInterval,
+        relativeStake: UnitInterval,
+        relays: [LedgerPeerRelay],
+        srvRelays: [String] = [],
+        unknownRelays: [Primitive] = []
+    ) {
         self.accumulatedRelativeStake = accumulatedRelativeStake
         self.relativeStake = relativeStake
         self.relays = relays
+        self.srvRelays = srvRelays
+        self.unknownRelays = unknownRelays
     }
 }
 
@@ -252,8 +286,7 @@ public struct BigLedgerPeerSnapshot: Serializable {
                     "BigLedgerPeerSnapshot v1: expected inner list[2+], got \(f[1])")
             }
             let poolStake = try decodeRational(inner[0], label: "relativeStake")
-            let relays = try decodeRelays(inner[1])
-            return LedgerPeer(accumulatedRelativeStake: accStake, relativeStake: poolStake, relays: relays)
+            return try decodeRelays(inner[1], accumulated: accStake, relative: poolStake)
         case .v2:
             // list[3]: [accumulatedRelativeStake, relativeStake, relays] — flattened
             guard f.count >= 3 else {
@@ -262,100 +295,103 @@ public struct BigLedgerPeerSnapshot: Serializable {
             }
             let accStake = try decodeRational(f[0], label: "accumulatedRelativeStake")
             let poolStake = try decodeRational(f[1], label: "relativeStake")
-            let relays = try decodeRelays(f[2])
-            return LedgerPeer(accumulatedRelativeStake: accStake, relativeStake: poolStake, relays: relays)
+            return try decodeRelays(f[2], accumulated: accStake, relative: poolStake)
         }
     }
 
     private static func decodeRational(_ p: Primitive, label: String) throws -> UnitInterval {
-        guard case .list(let f) = p, f.count >= 2,
-              let num = f[0].uint64Value, let den = f[1].uint64Value else {
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "BigLedgerPeerSnapshot: expected rational list[2] for \(label), got \(p)")
-        }
-        return UnitInterval(numerator: num, denominator: den)
+        try LedgerCBOR.unitInterval(p, "BigLedgerPeerSnapshot \(label)")
     }
 
-    private static func decodeRelays(_ p: Primitive) throws -> [LedgerPeerRelay] {
-        let items: [Primitive]
-        switch p {
-        case .list(let l): items = l
-        case .indefiniteList(let l): items = Array(l)
-        default:
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "BigLedgerPeerSnapshot: expected list for relays, got \(p)")
-        }
-        return try items.map { try decodeRelay($0) }
-    }
-
-    private static func decodeRelay(_ p: Primitive) throws -> LedgerPeerRelay {
-        // list[3]: [uint(type), uint(port), address]
-        // type 0 — DNS hostname: address = bytes(utf8)
-        // type 1 — IPv4 address: address = indefiniteList([uint(b0..b3)])
-        guard case .list(let f) = p, f.count >= 3 else {
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "BigLedgerPeerSnapshot: expected list[3+] for relay, got \(p)")
-        }
-        guard let port = portValue(f[1]) else {
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "BigLedgerPeerSnapshot: expected uint port in relay, got \(f[1])")
-        }
-        let relayType: UInt64
-        switch f[0] {
-        case .uint(let u): relayType = u
-        case .int(let i) where i >= 0: relayType = UInt64(i)
-        default:
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "BigLedgerPeerSnapshot: expected uint relay type, got \(f[0])")
-        }
-        let address = try addressFromPrimitive(f[2], type: relayType)
-        return LedgerPeerRelay(address: address, port: port)
-    }
-
-    private static func addressFromPrimitive(_ p: Primitive, type relayType: UInt64) throws -> String {
-        switch relayType {
-        case 0:
-            // DNS hostname stored as bytes (ASCII/UTF-8)
-            switch p {
-            case .bytes(let d):
-                guard let s = String(bytes: d, encoding: .utf8) else {
+    /// Decodes a peer's relays.
+    ///
+    ///   [0, port, bytes]        — DNS hostname
+    ///   [1, port, [4 octets]]   — IPv4 address
+    ///   [2, port, [16 octets]]  — IPv6 address
+    ///   [3, bytes]              — SRV domain, without a port
+    ///
+    /// A pool operator chooses its relays, so a kind that is not known must not
+    /// hide the other relays and pools. It is kept as it was sent.
+    private static func decodeRelays(
+        _ p: Primitive, accumulated: UnitInterval, relative: UnitInterval
+    ) throws -> LedgerPeer {
+        var relays: [LedgerPeerRelay] = []
+        var srvRelays: [String] = []
+        var unknownRelays: [Primitive] = []
+        for item in try LedgerCBOR.elements(p, "BigLedgerPeerSnapshot relays") {
+            guard let fields = item.arrayElements, let first = fields.first else {
+                throw LedgerStateDecodingError.unexpectedFormat(
+                    "BigLedgerPeerSnapshot: expected a relay list, got \(item)")
+            }
+            switch try LedgerCBOR.uint(first, "BigLedgerPeerSnapshot relay kind") {
+            case 0:
+                let (port, address) = try portAndAddress(fields)
+                relays.append(LedgerPeerRelay(address: try domain(address), port: port, kind: .dns))
+            case 1:
+                let (port, address) = try portAndAddress(fields)
+                let host = try octets(address, count: 4).map { String($0) }.joined(separator: ".")
+                relays.append(LedgerPeerRelay(address: host, port: port, kind: .ipv4))
+            case 2:
+                let (port, address) = try portAndAddress(fields)
+                let bytes = try octets(address, count: 16)
+                let host = stride(from: 0, to: 16, by: 2)
+                    .map { String(UInt16(bytes[$0]) << 8 | UInt16(bytes[$0 + 1]), radix: 16) }
+                    .joined(separator: ":")
+                relays.append(LedgerPeerRelay(address: host, port: port, kind: .ipv6))
+            case 3:
+                guard fields.count == 2 else {
                     throw LedgerStateDecodingError.unexpectedFormat(
-                        "BigLedgerPeerSnapshot: hostname bytes not valid UTF-8")
+                        "BigLedgerPeerSnapshot: expected [3, domain] for an SRV relay, got \(item)")
                 }
-                return s
-            case .string(let s):
-                return s
+                srvRelays.append(try domain(fields[1]))
             default:
-                throw LedgerStateDecodingError.unexpectedFormat(
-                    "BigLedgerPeerSnapshot: type-0 relay expected bytes hostname, got \(p)")
+                unknownRelays.append(item)
             }
-        case 1:
-            // IPv4 address: indefiniteList of 4 uint8 values
-            let octets: [UInt64]
-            switch p {
-            case .indefiniteList(let il):
-                octets = try Array(il).map {
-                    guard case .uint(let b) = $0, b <= 255 else {
-                        throw LedgerStateDecodingError.unexpectedFormat(
-                            "BigLedgerPeerSnapshot: expected uint8 in IPv4, got \($0)")
-                    }
-                    return b
-                }
-            case .bytes(let d) where d.count == 4:
-                octets = d.map { UInt64($0) }
-            default:
-                throw LedgerStateDecodingError.unexpectedFormat(
-                    "BigLedgerPeerSnapshot: type-1 relay expected IPv4 data, got \(p)")
-            }
-            guard octets.count == 4 else {
-                throw LedgerStateDecodingError.unexpectedFormat(
-                    "BigLedgerPeerSnapshot: IPv4 must have 4 octets, got \(octets.count)")
-            }
-            return "\(octets[0]).\(octets[1]).\(octets[2]).\(octets[3])"
-        default:
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "BigLedgerPeerSnapshot: unsupported relay type \(relayType)")
         }
+        return LedgerPeer(
+            accumulatedRelativeStake: accumulated, relativeStake: relative,
+            relays: relays, srvRelays: srvRelays, unknownRelays: unknownRelays)
+    }
+
+    private static func portAndAddress(_ fields: [Primitive]) throws -> (UInt16, Primitive) {
+        guard fields.count >= 3, let port = portValue(fields[1]) else {
+            throw LedgerStateDecodingError.unexpectedFormat(
+                "BigLedgerPeerSnapshot: expected [kind, port, address] for a relay, got \(fields)")
+        }
+        return (port, fields[2])
+    }
+
+    /// A domain name, sent as bytes (ASCII/UTF-8).
+    private static func domain(_ p: Primitive) throws -> String {
+        switch p {
+        case .string(let name): return name
+        case .bytes(let bytes):
+            if let name = String(bytes: bytes, encoding: .utf8) { return name }
+        default: break
+        }
+        throw LedgerStateDecodingError.unexpectedFormat(
+            "BigLedgerPeerSnapshot: expected a domain name, got \(p)")
+    }
+
+    /// An IP address, sent as a list of octets.
+    private static func octets(_ p: Primitive, count: Int) throws -> [UInt8] {
+        let octets: [UInt8]
+        if case .bytes(let bytes) = p {
+            octets = Array(bytes)
+        } else {
+            octets = try LedgerCBOR.elements(p, "BigLedgerPeerSnapshot IP address").map {
+                guard let octet = UInt8(exactly: try LedgerCBOR.uint($0, "BigLedgerPeerSnapshot octet")) else {
+                    throw LedgerStateDecodingError.unexpectedFormat(
+                        "BigLedgerPeerSnapshot: \($0) is not an octet")
+                }
+                return octet
+            }
+        }
+        guard octets.count == count else {
+            throw LedgerStateDecodingError.unexpectedFormat(
+                "BigLedgerPeerSnapshot: expected \(count) octets, got \(octets.count)")
+        }
+        return octets
     }
 
     private static func portValue(_ p: Primitive) -> UInt16? {
@@ -371,16 +407,35 @@ public struct BigLedgerPeerSnapshot: Serializable {
         let accDen = UInt64(peer.accumulatedRelativeStake.denominator)
         let poolNum = UInt64(peer.relativeStake.numerator)
         let poolDen = UInt64(peer.relativeStake.denominator)
-        let relaysPrim = Primitive.indefiniteList(IndefiniteList(peer.relays.map { relay in
-            Primitive.list([
-                .uint(0),
-                .uint(UInt64(relay.port)),
-                .bytes(Data(relay.address.utf8)),
-            ])
-        }))
+        var relays = try peer.relays.map { try encodeRelay($0) }
+        relays += peer.srvRelays.map { .list([.uint(3), .bytes(Data($0.utf8))]) }
+        relays += peer.unknownRelays
+        let relaysPrim = Primitive.indefiniteList(IndefiniteList(relays))
         return .list([
             .list([.uint(accNum), .uint(accDen)]),
             .list([.list([.uint(poolNum), .uint(poolDen)]), relaysPrim]),
+        ])
+    }
+
+    private static func encodeRelay(_ relay: LedgerPeerRelay) throws -> Primitive {
+        let kind: UInt64
+        let octets: [UInt8]
+        switch (relay.kind, try? SocketAddress(ipAddress: relay.address, port: Int(relay.port))) {
+        case (.dns, _):
+            return .list([.uint(0), .uint(UInt64(relay.port)), .bytes(Data(relay.address.utf8))])
+        case (.ipv4, .v4(let address)?):
+            kind = 1
+            octets = withUnsafeBytes(of: address.address.sin_addr) { Array($0) }
+        case (.ipv6, .v6(let address)?):
+            kind = 2
+            octets = withUnsafeBytes(of: address.address.sin6_addr) { Array($0) }
+        default:
+            throw LedgerStateDecodingError.unexpectedFormat(
+                "BigLedgerPeerSnapshot: \(relay.address) is not an address of kind \(relay.kind)")
+        }
+        return .list([
+            .uint(kind), .uint(UInt64(relay.port)),
+            .indefiniteList(IndefiniteList(octets.map { .uint(UInt64($0)) })),
         ])
     }
 

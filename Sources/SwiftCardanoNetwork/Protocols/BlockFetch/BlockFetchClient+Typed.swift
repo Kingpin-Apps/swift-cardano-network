@@ -15,8 +15,7 @@ extension BlockFetchClient {
     ///
     /// Each `ByteBuffer` delivered by the node is encoded as:
     /// ```
-    /// [era, #6.24(block_cbor)]   ; Shelley+
-    /// [era, bstr]                ; Byron / fallback
+    /// [tag, block]   ; tag: 0 and 1 = Byron, 2 = Shelley … 7 = Conway
     /// ```
     /// This method extracts the era and block bytes, then delegates to
     /// `RawBlock.decodeEra()` which calls `EraBlock.fromBlockCBOR(data:era:)`.
@@ -49,10 +48,11 @@ extension BlockFetchClient {
 
     // MARK: - Private
 
-    /// Parse an era-tagged block buffer `[era, #6.24(block_bytes)]` into a `RawBlock`
-    /// and decode it into an `EraBlock`.
+    /// Parse a block buffer `[tag, block]` into a `RawBlock` and decode it into an
+    /// `EraBlock`.
     ///
-    /// This mirrors the logic in `ChainSyncCodec.readWrappedBlock`.
+    /// This mirrors the logic in `ChainSyncCodec.readWrappedBlock`. The block may also
+    /// be the content of a byte string, with or without tag 24.
     private func parseEraBlock(from buffer: ByteBuffer) throws -> EraBlock {
         var buf = buffer
 
@@ -61,26 +61,21 @@ extension BlockFetchClient {
             throw BlockFetchDecodeError.unexpectedEraWrapperLength(arrayLen)
         }
 
-        let era = try CBORLite.readUInt(from: &buf)
+        let blockTag = try CBORLite.readUInt(from: &buf)
 
-        // The block content may be tag-24 wrapped (Shelley+) or a raw byte string (Byron).
-        let rawCBOR: ByteBuffer
-        if let major = CBORLite.peekMajorType(from: buf), major == CBORLite.majorTag {
+        let block: ByteBuffer
+        switch CBORLite.peekMajorType(from: buf) {
+        case CBORLite.majorTag:
             let tagNum = try CBORLite.readTag(from: &buf)
-            if tagNum == 24 {
-                rawCBOR = try CBORLite.readByteStringBuffer(from: &buf)
-            } else {
-                // Unknown tag — skip and take remaining bytes.
-                try CBORLite.skipValue(in: &buf)
-                rawCBOR = buf
-            }
-        } else {
-            // Plain byte string (Byron / fallback).
-            rawCBOR = buf
+            guard tagNum == 24 else { throw CBORError.unexpectedTag(tagNum) }
+            block = try CBORLite.readByteStringBuffer(from: &buf)
+        case CBORLite.majorByteString:
+            block = try CBORLite.readByteStringBuffer(from: &buf)
+        default:
+            block = buf
         }
 
-        let rawBlock = RawBlock(era: era, rawCBOR: rawCBOR)
-        return try rawBlock.decodeEra()
+        return try RawBlock(blockTag: blockTag, block: block, tagged: buffer).decodeEra()
     }
 }
 

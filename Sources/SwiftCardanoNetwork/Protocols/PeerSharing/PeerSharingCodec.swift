@@ -73,20 +73,7 @@ public struct PeerSharingCodec: ProtocolCodec, Sendable {
             // and indefinite-length encoding (the latter is what real
             // cardano-node relays produce — minicbor emits 9F ... FF for
             // streaming-shape collections).
-            let count = try CBORLite.readArrayHeader(from: &buffer)
-            var peers: [PeerAddress] = []
-            if count == -1 {
-                while !CBORLite.peekIsBreak(buffer) {
-                    peers.append(try readPeerAddress(from: &buffer))
-                }
-                CBORLite.skipBreakIfPresent(from: &buffer)
-            } else {
-                peers.reserveCapacity(count)
-                for _ in 0..<count {
-                    peers.append(try readPeerAddress(from: &buffer))
-                }
-            }
-            return .sharePeers(peers)
+            return .sharePeers(try CBORLite.readArray(from: &buffer, readPeerAddress))
 
         case 2:
             guard arrayLen == 1 else { throw PeerSharingError.unexpectedArrayLength(arrayLen) }
@@ -104,7 +91,10 @@ public struct PeerSharingCodec: ProtocolCodec, Sendable {
         case .ipv4(let addr, let port):
             CBORLite.writeArrayHeader(count: 3, into: &buf)
             CBORLite.writeUInt(0, into: &buf)
-            CBORLite.writeUInt(UInt64(addr), into: &buf)
+            // The node sends its `HostAddress`, a word in network byte order that is
+            // written as a number of its little-endian host: the first octet is the
+            // least significant byte. `PeerAddress` has it as the most significant.
+            CBORLite.writeUInt(UInt64(addr.byteSwapped), into: &buf)
             CBORLite.writeUInt(UInt64(port), into: &buf)
 
         case .ipv6(let addr, let port):
@@ -125,7 +115,7 @@ public struct PeerSharingCodec: ProtocolCodec, Sendable {
         switch kind {
         case 0:
             guard count == 3 else { throw PeerSharingError.unexpectedArrayLength(count) }
-            let addr = try readUInt32(from: &buf)
+            let addr = try readUInt32(from: &buf).byteSwapped
             let port = try readUInt16(from: &buf)
             return .ipv4(addr: addr, port: port)
 

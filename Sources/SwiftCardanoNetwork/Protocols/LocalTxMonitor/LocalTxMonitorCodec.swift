@@ -12,7 +12,8 @@ import NIOCore
 ///                                    ; tag 4 is unused
 /// msgNextTx           = [5]
 /// msgReplyNextTx      = [6]          ; no tx (snapshot exhausted)
-///                     / [6, bstr]    ; raw tx CBOR bytes
+///                     / [6, [era, #6.24(bstr)]]  ; bstr = raw tx CBOR bytes
+///                     / [6, bstr]                ; the same without the era
 /// msgHasTx            = [7, [eraIndex, bstr]]   ; OneEraGenTxId
 ///                     / [7, bstr]                ; legacy bare-hash form (decoder only)
 /// msgReplyHasTx       = [8, bool]
@@ -57,6 +58,11 @@ public struct LocalTxMonitorCodec: ProtocolCodec, Sendable {
             if let tx = tx {
                 CBORLite.writeArrayHeader(count: 2, into: &buf)
                 CBORLite.writeUInt(6, into: &buf)
+                if let era = tx.era {
+                    CBORLite.writeArrayHeader(count: 2, into: &buf)
+                    CBORLite.writeUInt(era, into: &buf)
+                    CBORLite.writeTag(24, into: &buf)
+                }
                 CBORLite.writeByteBuffer(tx.rawCBOR, into: &buf)
             } else {
                 CBORLite.writeArrayHeader(count: 1, into: &buf)
@@ -103,8 +109,8 @@ public struct LocalTxMonitorCodec: ProtocolCodec, Sendable {
             for m in measures {
                 CBORLite.writeText(m.key, into: &buf)
                 CBORLite.writeArrayHeader(count: 2, into: &buf)
-                CBORLite.writeUInt(UInt64(bitPattern: m.current), into: &buf)
-                CBORLite.writeUInt(UInt64(bitPattern: m.capacity), into: &buf)
+                CBORLite.writeInt64(m.current, into: &buf)
+                CBORLite.writeInt64(m.capacity, into: &buf)
             }
         }
 
@@ -142,7 +148,8 @@ public struct LocalTxMonitorCodec: ProtocolCodec, Sendable {
             return .nextTx
 
         case 6:
-            // Spec: [6] (snapshot exhausted) or [6, bstr] (raw tx).
+            // [6] (snapshot exhausted) or [6, [era, #6.24(bstr)]], the form of a
+            // node that knows several eras. A bare [6, bstr] is read too.
             // Accept legacy [6, null] as equivalent to [6] for back-compat with
             // earlier versions of this codec.
             if arrayLen == 1 {
@@ -152,6 +159,14 @@ public struct LocalTxMonitorCodec: ProtocolCodec, Sendable {
             if CBORLite.peekIsNull(buf) {
                 try CBORLite.readNull(from: &buf)
                 return .replyNextTx(nil)
+            } else if CBORLite.peekMajorType(from: buf) == CBORLite.majorArray {
+                let inner = try CBORLite.readArrayHeader(from: &buf)
+                guard inner == 2 else { throw LocalTxMonitorError.unexpectedArrayLength(inner) }
+                let era = try CBORLite.readUInt(from: &buf)
+                let tagNum = try CBORLite.readTag(from: &buf)
+                guard tagNum == 24 else { throw CBORError.unexpectedTag(tagNum) }
+                let txBuf = try CBORLite.readByteStringBuffer(from: &buf)
+                return .replyNextTx(MempoolTx(rawCBOR: txBuf, era: era))
             } else {
                 let txBuf = try CBORLite.readByteStringBuffer(from: &buf)
                 return .replyNextTx(MempoolTx(rawCBOR: txBuf))
@@ -203,10 +218,9 @@ public struct LocalTxMonitorCodec: ProtocolCodec, Sendable {
         case 12:
             // [12, totalTxs, {* text => [integer, integer]}]
             guard arrayLen == 3 else { throw LocalTxMonitorError.unexpectedArrayLength(arrayLen) }
-            let totalTxs = UInt32(try CBORLite.readUInt(from: &buf))
-            let mapLen   = try CBORLite.readMapHeader(from: &buf)
+            let totalTxs = try CBORLite.readUInt(as: UInt32.self, from: &buf)
             var measures: [(key: String, current: Int64, capacity: Int64)] = []
-            for _ in 0..<mapLen {
+            try CBORLite.forEachMapEntry(in: &buf) { buf in
                 let key     = try CBORLite.readText(from: &buf)
                 let pairLen = try CBORLite.readArrayHeader(from: &buf)
                 guard pairLen == 2 else { throw LocalTxMonitorError.unexpectedArrayLength(pairLen) }

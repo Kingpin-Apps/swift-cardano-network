@@ -7,9 +7,13 @@ import NIOCore
 /// Decode `rawCBOR` with `swift-cardano-core` to obtain a typed transaction.
 public struct MempoolTx: @unchecked Sendable {
     public var rawCBOR: ByteBuffer
+    /// The era the node holds the transaction in, numbered as in `CardanoEraIndex`.
+    /// `nil` if the transaction was sent without its era.
+    public var era: UInt64?
 
-    public init(rawCBOR: ByteBuffer) {
+    public init(rawCBOR: ByteBuffer, era: UInt64? = nil) {
         self.rawCBOR = rawCBOR
+        self.era = era
     }
 }
 
@@ -67,7 +71,7 @@ public enum CardanoEraIndex {
 /// [2, slotNo]                                  — acquired(slotNo)
 /// [3]                                          — release
 /// [5]                                          — nextTx  (tag 4 unused)
-/// [6]           / [6, bstr]                    — replyNextTx(tx?)
+/// [6]           / [6, [era, #6.24(bstr)]]      — replyNextTx(tx?)
 /// [7, [eraIndex, bstr]]                        — hasTx(eraIndex, txId)  ; OneEraGenTxId
 /// [8, bool]                                    — replyHasTx(bool)
 /// [9]                                          — getSizes

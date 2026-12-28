@@ -15,6 +15,9 @@ import SwiftCardanoCore
 /// SERIALISE reference order puts nonces before counters.  The decoder scans for
 /// the counters map by key/value type so it is position-agnostic.
 ///
+/// Nodes from before `previousEpochNonce` was added to `PraosState` (cardano-node
+/// 10.6.x and older) send 7 fields: the same ones without `previousEpochNonce`.
+///
 /// `WithOrigin SlotNo` wire encoding:
 ///   - `Origin` → `[0]`  (or `[]` in test / hand-crafted CBOR)
 ///   - `At slot` → `[1, slot]`
@@ -50,7 +53,10 @@ public struct ChainDepState: Serializable {
     public let epochNonce: Data?
 
     /// Previous epoch nonce — the prior epoch's `epochNonce`, retained for
-    /// rollback windows that span an epoch boundary.  `nil` = NeutralNonce.
+    /// rollback windows that span an epoch boundary.
+    ///
+    /// `nil` = NeutralNonce, or a node that sends the 7-field state, which does
+    /// not have this nonce (cardano-node 10.6.x and older).
     public let previousEpochNonce: Data?
 
     /// Look-ahead-buffer nonce — derived from the hash of the previous block.
@@ -95,7 +101,7 @@ public struct ChainDepState: Serializable {
             )
         }
 
-        lastSlot = try? Self.decodeWithOriginSlot(f[0])
+        lastSlot = try Self.decodeWithOriginSlot(f[0])
 
         // Locate ocertCounters by scanning for the CBOR map whose keys are 28-byte
         // byte strings (pool issuer key hashes, Blake2b-224) and whose values are uints.
@@ -113,13 +119,18 @@ public struct ChainDepState: Serializable {
         //   evolvingNonce, candidateNonce, epochNonce,
         //   previousEpochNonce, labNonce, lastEpochBlockNonce.
         let remaining = f.indices.compactMap { i in (i == 0 || i == ocertIdx) ? nil : f[i] }
-        evolvingNonce       = remaining.count > 0 ? Self.decodeNonce(remaining[0]) : nil
-        candidateNonce      = remaining.count > 1 ? Self.decodeNonce(remaining[1]) : nil
-        epochNonce          = remaining.count > 2 ? Self.decodeNonce(remaining[2]) : nil
-        previousEpochNonce  = remaining.count > 3 ? Self.decodeNonce(remaining[3]) : nil
-        labNonce            = remaining.count > 4 ? Self.decodeNonce(remaining[4]) : nil
-        lastEpochBlockNonce = remaining.count > 5 ? Self.decodeNonce(remaining[5]) : nil
-        rawExtraFields      = remaining.count > 6 ? Array(remaining[6...]) : []
+        evolvingNonce  = try Self.decodeNonce(remaining[0], "evolvingNonce")
+        candidateNonce = try Self.decodeNonce(remaining[1], "candidateNonce")
+        epochNonce     = try Self.decodeNonce(remaining[2], "epochNonce")
+        // The 7-field state has no previousEpochNonce, so the nonces after it
+        // sit one place earlier.
+        let hasPreviousEpochNonce = remaining.count >= 6
+        let tail = hasPreviousEpochNonce ? 4 : 3
+        previousEpochNonce = hasPreviousEpochNonce
+            ? try Self.decodeNonce(remaining[3], "previousEpochNonce") : nil
+        labNonce            = try Self.decodeNonce(remaining[tail], "labNonce")
+        lastEpochBlockNonce = try Self.decodeNonce(remaining[tail + 1], "lastEpochBlockNonce")
+        rawExtraFields      = Array(remaining.dropFirst(tail + 2))
     }
 
     public func toPrimitive() throws -> Primitive {
@@ -162,25 +173,17 @@ public struct ChainDepState: Serializable {
     /// Wire (Conway node): `Origin` = `[0]`, `At slot` = `[1, slot]`.
     /// Legacy / test CBOR: `Origin` = `[]`, `At slot` = `[slot]`.
     private static func decodeWithOriginSlot(_ p: Primitive) throws -> UInt64? {
-        switch p {
-        case .list(let elems):
-            guard !elems.isEmpty else { return nil }   // [] = Origin (legacy)
-            switch elems[0] {
-            case .uint(0), .int(0): return nil         // [0] = Origin
-            case .uint(1), .int(1):                    // [1, slot] = At(slot)
-                guard elems.count >= 2 else { return nil }
-                switch elems[1] {
-                case .uint(let v): return UInt64(v)
-                case .int(let v) where v >= 0: return UInt64(v)
-                default: return nil
-                }
-            case .uint(let v): return UInt64(v)        // [slot] = At(slot) (legacy)
-            case .int(let v) where v >= 0: return UInt64(v)
-            default: return nil
-            }
-        case .uint(let v): return UInt64(v)
-        case .int(let v) where v >= 0: return UInt64(v)
-        default: return nil
+        guard case .list(let elems) = p else {
+            return try LedgerCBOR.uint(p, "ChainDepState lastSlot")
+        }
+        guard let first = elems.first else { return nil }      // [] = Origin (legacy)
+        switch (try LedgerCBOR.uint(first, "ChainDepState lastSlot"), elems.count) {
+        case (0, 1): return nil                                // [0] = Origin
+        case (1, 2): return try LedgerCBOR.uint(elems[1], "ChainDepState lastSlot")
+        case (let slot, 1): return slot                        // [slot] = At(slot) (legacy)
+        default:
+            throw LedgerStateDecodingError.unexpectedFormat(
+                "ChainDepState: unknown form of lastSlot: \(p)")
         }
     }
 
@@ -193,26 +196,27 @@ public struct ChainDepState: Serializable {
     /// Legacy forms still accepted:
     ///   - CBOR `null`   → `nil`
     ///   - `bytes(32)`   → `Data`
-    private static func decodeNonce(_ p: Primitive) -> Data? {
+    private static func decodeNonce(_ p: Primitive, _ name: String) throws -> Data? {
+        let hash: Primitive
         switch p {
-        case .null:                                    return nil
-        case .bytes(let d) where d.count == 32:        return d
-        case .byteArray(let b) where b.count == 32:    return Data(b)
+        case .null: return nil
         case .list(let elems):
-            guard let first = elems.first else { return nil }
-            switch first {
-            case .uint(0), .int(0):
-                return nil                              // [0] = NeutralNonce
-            case .uint(1), .int(1):
-                guard elems.count >= 2 else { return nil }
-                switch elems[1] {
-                case .bytes(let d)     where d.count == 32: return d
-                case .byteArray(let b) where b.count == 32: return Data(b)
-                default: return nil
-                }
-            default: return nil
+            switch (elems.first, elems.count) {
+            case (nil, _), (.uint(0), 1), (.int(0), 1): return nil
+            case (.uint(1), 2), (.int(1), 2): hash = elems[1]
+            default:
+                // Not a nonce: reporting it as neutral would be a wrong value.
+                throw LedgerStateDecodingError.unexpectedFormat(
+                    "ChainDepState: \(name) is not a nonce: \(p)")
             }
-        default: return nil
+        default: hash = p
+        }
+        switch hash {
+        case .bytes(let d) where d.count == 32:     return d
+        case .byteArray(let b) where b.count == 32: return Data(b)
+        default:
+            throw LedgerStateDecodingError.unexpectedFormat(
+                "ChainDepState: \(name) is not a 32-byte hash: \(p)")
         }
     }
 
@@ -286,7 +290,7 @@ public struct ChainDepState: Serializable {
         for (k, v) in m {
             dict.append((try k.toPrimitive(), .uint(UInt64(v))))
         }
-        return .frozenDict(Dictionary(uniqueKeysWithValues: dict))
+        return .frozenDict(try LedgerCBOR.dictionary(dict))
     }
 }
 

@@ -61,7 +61,7 @@ public struct VoteDelegatees: Serializable {
             let value = try entry.drep.toPrimitive()
             pairs.append((key, value))
         }
-        return .frozenDict(Dictionary(uniqueKeysWithValues: pairs))
+        return .frozenDict(try LedgerCBOR.dictionary(pairs))
     }
 
     public func hash(into hasher: inout Hasher) {
