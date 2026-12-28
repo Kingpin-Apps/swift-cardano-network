@@ -214,6 +214,22 @@ struct NIOInterfaceDirectionTests {
         }
     }
 
+    @Test(arguments: 1..<12)
+    func splitHandshakeReplyIsJoined(at cut: Int) async throws {
+        try await withInterface { interface, group in
+            // MsgAcceptVersion(15, mainnet, peerSharing 0)
+            let accept: [UInt8] = [
+                0x83, 0x01, 0x0F, 0x84, 0x1A, 0x2D, 0x96, 0x4A, 0x09, 0xF4, 0x00, 0xF4,
+            ]
+            let bytes = segment(0x8000, Array(accept[..<cut])) + segment(0x8000, Array(accept[cut...]))
+            let peer = try await RawPeer(group: group, sends: bytes, closes: true)
+            await interface.dispatch(.connect(peer.pid))
+            let events = await collect(interface, until: isDisconnected)
+            #expect(events.map(label) == ["connected", "message handshake", "disconnected"])
+            await peer.stop()
+        }
+    }
+
     @Test func messageThatNeverEndsIsCutOff() async throws {
         try await withInterface { interface, group in
             // An endless list of addresses in one-byte segments
