@@ -23,9 +23,9 @@ extension BlockFetchClient {
     /// The answer is checked against the request: the first and the last block have
     /// the slots and hashes of the two points (a point that is `.origin` is not
     /// compared), each block names the one before it as its predecessor, and each
-    /// Shelley+ body has the hash that its header gives. A peer that fails a check
-    /// is disconnected. Transactions of Byron blocks are not compared with the proof
-    /// in the header. The checks do not show that the points, or blocks fetched up to
+    /// body is the one that its header commits to (as in the ledger, except the shared
+    /// seed computation data of a Byron block). A peer that fails a check is
+    /// disconnected. The checks do not show that the points, or blocks fetched up to
     /// `.origin`, are on the honest chain.
     ///
     /// ```swift
@@ -78,6 +78,9 @@ extension BlockFetchClient {
             if let block = block.block,
                 try block.bodyHash() != block.header.headerBody.blockBodyHash
             {
+                throw BlockFetchError.invalidBody(index: index)
+            }
+            if case .byron(let byron) = block, try !byron.bodyMatchesHeader() {
                 throw BlockFetchError.invalidBody(index: index)
             }
             predecessor = id.hash
