@@ -358,6 +358,10 @@ private func writeCBORText(_ s: String, into buf: inout ByteBuffer) {
 
 // MARK: - Decode helpers
 
+// Input that ends too early throws `CBORError.truncated`, on which the protocol driver
+// waits for the next mux segment. `HandshakeError.malformedMessage` means that no
+// further bytes can make the message valid.
+
 /// Returns true if the next byte is a CBOR array header (major type 4) without consuming it.
 private func peekIsCBORArray(_ buf: ByteBuffer) -> Bool {
     guard let b = buf.getInteger(at: buf.readerIndex, as: UInt8.self) else { return false }
@@ -365,7 +369,7 @@ private func peekIsCBORArray(_ buf: ByteBuffer) -> Bool {
 }
 
 private func readCBORByte(from buf: inout ByteBuffer) throws -> UInt8 {
-    guard let b = buf.readInteger(as: UInt8.self) else { throw HandshakeError.malformedMessage }
+    guard let b = buf.readInteger(as: UInt8.self) else { throw CBORError.truncated }
     return b
 }
 
@@ -379,16 +383,16 @@ private func readCBORHead(from buf: inout ByteBuffer) throws -> (major: UInt8, v
     case 0...23:
         return (major, UInt64(info))
     case 24:
-        guard let v = buf.readInteger(as: UInt8.self) else { throw HandshakeError.malformedMessage }
+        guard let v = buf.readInteger(as: UInt8.self) else { throw CBORError.truncated }
         return (major, UInt64(v))
     case 25:
-        guard let v = buf.readInteger(endianness: .big, as: UInt16.self) else { throw HandshakeError.malformedMessage }
+        guard let v = buf.readInteger(endianness: .big, as: UInt16.self) else { throw CBORError.truncated }
         return (major, UInt64(v))
     case 26:
-        guard let v = buf.readInteger(endianness: .big, as: UInt32.self) else { throw HandshakeError.malformedMessage }
+        guard let v = buf.readInteger(endianness: .big, as: UInt32.self) else { throw CBORError.truncated }
         return (major, UInt64(v))
     case 27:
-        guard let v = buf.readInteger(endianness: .big, as: UInt64.self) else { throw HandshakeError.malformedMessage }
+        guard let v = buf.readInteger(endianness: .big, as: UInt64.self) else { throw CBORError.truncated }
         return (major, v)
     default:
         throw HandshakeError.malformedMessage
@@ -437,7 +441,7 @@ private func readCBORBool(from buf: inout ByteBuffer) throws -> Bool {
 
 private func readCBORText(from buf: inout ByteBuffer) throws -> String {
     let length = try readCBORLength(major: 3, from: &buf)
-    guard let bytes = buf.readBytes(length: length) else { throw HandshakeError.malformedMessage }
+    guard let bytes = buf.readBytes(length: length) else { throw CBORError.truncated }
     return String(bytes: bytes, encoding: .utf8) ?? ""
 }
 
@@ -450,9 +454,8 @@ private func skipCBORItem(from buf: inout ByteBuffer, depth: Int = 0) throws {
         // Integers, simple values and floats keep their value in the head.
         break
     case 2, 3:
-        guard head.value <= UInt64(Int32.max), buf.readableBytes >= Int(head.value) else {
-            throw HandshakeError.malformedMessage
-        }
+        guard head.value <= UInt64(Int32.max) else { throw HandshakeError.malformedMessage }
+        guard buf.readableBytes >= Int(head.value) else { throw CBORError.truncated }
         buf.moveReaderIndex(forwardBy: Int(head.value))
     case 4:
         for _ in 0..<head.value { try skipCBORItem(from: &buf, depth: depth + 1) }

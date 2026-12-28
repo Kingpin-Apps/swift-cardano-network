@@ -56,11 +56,18 @@ final class ScriptedNode: Sendable {
 
     /// Listens on a loopback TCP port.
     /// - Parameter handshake: The answer to the version proposal.
-    init(handshake: [UInt8] = acceptNodeToNode, script: @escaping Script) async throws {
+    convenience init(
+        handshake: [UInt8] = acceptNodeToNode, script: @escaping Script
+    ) async throws {
+        try await self.init(handshakeSegments: [handshake], script: script)
+    }
+
+    /// Listens on a loopback TCP port, and answers the version proposal in several segments.
+    init(handshakeSegments: [[UInt8]], script: @escaping Script) async throws {
         let log = ScriptedNodeLog()
         self.log = log
         self.socketPath = nil
-        self.server = try await Self.bootstrap(handshake, log, script)
+        self.server = try await Self.bootstrap(handshakeSegments, log, script)
             .bind(host: "127.0.0.1", port: 0).get()
     }
 
@@ -70,12 +77,12 @@ final class ScriptedNode: Sendable {
         self.log = log
         let path = "/tmp/scn-\(UUID().uuidString.prefix(8)).sock"
         self.socketPath = path
-        self.server = try await Self.bootstrap(Self.acceptNodeToClient(version), log, script)
+        self.server = try await Self.bootstrap([Self.acceptNodeToClient(version)], log, script)
             .bind(unixDomainSocketPath: path, cleanupExistingSocketFile: true).get()
     }
 
     private static func bootstrap(
-        _ handshake: [UInt8], _ log: ScriptedNodeLog,
+        _ handshake: [[UInt8]], _ log: ScriptedNodeLog,
         _ script: @escaping Script
     ) -> ServerBootstrap {
         ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
@@ -124,7 +131,15 @@ final class ScriptedNode: Sendable {
         handshake: [UInt8] = acceptNodeToNode, script: @escaping Script,
         _ body: @Sendable (NodeToNodeConnection, ScriptedNode) async throws -> Result
     ) async throws -> Result {
-        let node = try await ScriptedNode(handshake: handshake, script: script)
+        try await withPeer(handshakeSegments: [handshake], script: script, body)
+    }
+
+    /// The same, with the answer to the version proposal cut into segments.
+    static func withPeer<Result: Sendable>(
+        handshakeSegments: [[UInt8]], script: @escaping Script,
+        _ body: @Sendable (NodeToNodeConnection, ScriptedNode) async throws -> Result
+    ) async throws -> Result {
+        let node = try await ScriptedNode(handshakeSegments: handshakeSegments, script: script)
         do {
             let result = try await CardanoNode.withNode(config: node.configuration) {
                 try await body($0, node)
@@ -168,13 +183,13 @@ private final class ScriptHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias OutboundOut = ByteBuffer
 
-    private let handshake: [UInt8]
+    private let handshake: [[UInt8]]
     private let log: ScriptedNodeLog
     private let script: ScriptedNode.Script
     private var pending = ByteBuffer()
 
     init(
-        handshake: [UInt8], log: ScriptedNodeLog,
+        handshake: [[UInt8]], log: ScriptedNodeLog,
         script: @escaping ScriptedNode.Script
     ) {
         self.handshake = handshake
@@ -195,7 +210,7 @@ private final class ScriptHandler: ChannelInboundHandler {
             log.append(protocolID, payload)
 
             let isHandshake = protocolID == MuxSDU.ProtocolID.handshake
-            for answer in isHandshake ? [handshake] : script(protocolID, payload) {
+            for answer in isHandshake ? handshake : script(protocolID, payload) {
                 send(answer, protocolID: protocolID, context: context)
             }
         }
