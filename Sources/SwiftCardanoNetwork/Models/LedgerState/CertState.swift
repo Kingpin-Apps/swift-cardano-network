@@ -46,17 +46,14 @@ public struct StakePointer: Sendable, Equatable, Hashable {
 
 // MARK: - UMapEntry
 
-/// A single entry in the Conway unified stake map (UMap).
+/// The account of one registered stake credential.
 ///
-/// Wire format: a 4-element CBOR list per entry value, with `null` for absent fields:
+/// The ledger writes an account in one of two forms, by version:
 /// ```
-/// [StrictMaybe(reward), StrictMaybe(deposit), StrictMaybe(poolKeyHash), StrictMaybe(drep)]
+/// [[[reward, deposit]], pointers, [poolKeyHash], [drep]]
+/// [reward, deposit, poolKeyHash / null, drep / null]
 /// ```
-///
-/// - `reward`:      `null` if no rewards accumulated yet, else `uint(lovelace)`.
-/// - `deposit`:     `null` if no deposit held (shouldn't happen post-registration), else `uint`.
-/// - `poolKeyHash`: `null` if not delegating, else `bytes(28)`.
-/// - `drep`:        `null` if no vote delegation, else DRep-encoded list (e.g. `[2]` for abstain).
+/// In the first form each part but `pointers` is a `StrictMaybe`: `[]` when absent.
 public struct UMapEntry: Serializable {
     /// The stake credential this entry belongs to.
     public let credential: StakeCredential
@@ -89,18 +86,10 @@ public struct UMapEntry: Serializable {
                 "UMapEntry: expected [credential, reward, deposit, poolOperator?, drep?]")
         }
         credential = try StakeCredential(from: f[0])
-        switch f[1] {
-        case .uint(let u):              reward = UInt64(u)
-        case .int(let i) where i >= 0:  reward = UInt64(i)
-        default:                        reward = 0
-        }
-        switch f[2] {
-        case .uint(let u):              deposit = UInt64(u)
-        case .int(let i) where i >= 0:  deposit = UInt64(i)
-        default:                        deposit = 0
-        }
-        poolOperator = (f[3] == .null) ? nil : (try? PoolOperator(from: f[3]))
-        drep         = (f[4] == .null) ? nil : (try? DRep(from: f[4]))
+        reward       = try LedgerCBOR.uint(f[1], "UMapEntry reward")
+        deposit      = try LedgerCBOR.uint(f[2], "UMapEntry deposit")
+        poolOperator = (f[3] == .null) ? nil : try PoolOperator(from: f[3])
+        drep         = (f[4] == .null) ? nil : try DRep(from: f[4])
     }
 
     public func toPrimitive() throws -> Primitive {
@@ -144,8 +133,9 @@ public struct UMapEntry: Serializable {
 ///
 /// Wire format: a 4-element CBOR list `[umap, futureGenDelegs, genDelegs, iRewards]`.
 ///
-/// - `umap`: `[elemMap, ptrMap]` — the unified stake/reward/delegation map.
-///   - `elemMap`: `{ StakeCredential → [null|Coin, null|Coin, null|bytes28, null|DRep] }`
+/// - `umap`: `[elemMap, ptrMap]` — the unified stake/reward/delegation map. Newer ledger
+///   versions send the `elemMap` alone.
+///   - `elemMap`: `{ StakeCredential → account }`; ``UMapEntry`` gives the account's two forms.
 ///   - `ptrMap`: `{ StakePointer → StakeCredential }` — always empty in Conway.
 /// - `futureGenDelegs`, `genDelegs`, `iRewards`: legacy genesis/MIR fields — always empty
 ///   in Conway; kept opaque.
@@ -185,6 +175,13 @@ public struct DState: Serializable {
         rawGenDelegs            = f[2]
         rawInstantaneousRewards = f[3]
 
+        // Newer ledger versions have no pointers and send the accounts alone.
+        if LedgerCBOR.pairsIfMap(f[0]) != nil {
+            accounts      = try Self.parseElemMap(f[0])
+            stakePointers = []
+            return
+        }
+
         // UMap = [elemMap, ptrMap]
         guard case .list(let um) = f[0], um.count >= 2 else {
             throw LedgerStateDecodingError.unexpectedFormat(
@@ -199,10 +196,10 @@ public struct DState: Serializable {
         for entry in accounts {
             let key = try entry.credential.toPrimitive()
             let value = Primitive.list([
-                entry.reward > 0 ? .uint(UInt64(entry.reward)) : .null,
-                entry.deposit > 0 ? .uint(UInt64(entry.deposit)) : .null,
-                (try entry.poolOperator?.toPrimitive()) ?? .null,
-                (try? entry.drep?.toPrimitive()) ?? .null,
+                .list([.list([.uint(entry.reward), .uint(entry.deposit)])]),
+                .cborTag(CBORTag(tag: 258, value: .list([]))),
+                .list(try entry.poolOperator.map { [try $0.toPrimitive()] } ?? []),
+                .list(try entry.drep.map { [try $0.toPrimitive()] } ?? []),
             ])
             elemPairs.append((key, value))
         }
@@ -211,8 +208,8 @@ public struct DState: Serializable {
             ptrPairs.append((ptr.toPrimitive(), try cred.toPrimitive()))
         }
         let umap = Primitive.list([
-            .frozenDict(Dictionary(uniqueKeysWithValues: elemPairs)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: ptrPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(elemPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(ptrPairs)),
         ])
         return .list([umap, rawFutureGenDelegs, rawGenDelegs, rawInstantaneousRewards])
     }
@@ -230,21 +227,7 @@ public struct DState: Serializable {
         }
         return try pairs.map { (key, value) in
             let credential = try StakeCredential(from: key)
-            guard case .list(let elems) = value, elems.count >= 4 else {
-                throw LedgerStateDecodingError.unexpectedFormat(
-                    "DState: UMElem must be [reward, deposit, spool, drep]")
-            }
-            let reward: UInt64 = Self.nullableUInt(elems[0]) ?? 0
-            let deposit: UInt64 = Self.nullableUInt(elems[1]) ?? 0
-            let poolOperator: PoolOperator? = (elems[2] == .null) ? nil : (try? PoolOperator(from: elems[2]))
-            let drep: DRep? = elems[3] == .null ? nil : (try? DRep(from: elems[3]))
-            return UMapEntry(
-                credential: credential,
-                reward: reward,
-                deposit: deposit,
-                poolOperator: poolOperator,
-                drep: drep
-            )
+            return try parseAccount(value, credential: credential)
         }
     }
 
@@ -266,22 +249,46 @@ public struct DState: Serializable {
         }
     }
 
-    private static func nullableUInt(_ p: Primitive) -> UInt64? {
-        switch p {
-        case .uint(let v): return UInt64(v)
-        case .int(let v) where v >= 0: return UInt64(v)
-        case .null: return nil
-        default: return nil
+    private static func parseAccount(
+        _ value: Primitive, credential: StakeCredential
+    ) throws -> UMapEntry {
+        guard case .list(let elems) = value, elems.count == 4 else {
+            throw LedgerStateDecodingError.unexpectedFormat(
+                "DState: an account must have 4 elements, got \(value)")
         }
-    }
-
-    private static func nullableBytes(_ p: Primitive) -> Data? {
-        switch p {
-        case .bytes(let d): return d
-        case .byteArray(let b): return Data(b)
-        case .null: return nil
-        default: return nil
+        let reward: UInt64
+        let deposit: UInt64
+        let pool: Primitive?
+        let drep: Primitive?
+        if case .list = elems[0] {
+            // [[[reward, deposit]], pointers, [pool], [drep]]
+            if let pair = try LedgerCBOR.strictMaybe(elems[0], "DState reward and deposit") {
+                guard case .list(let parts) = pair, parts.count == 2 else {
+                    throw LedgerStateDecodingError.unexpectedFormat(
+                        "DState: expected [reward, deposit], got \(pair)")
+                }
+                reward  = try LedgerCBOR.uint(parts[0], "DState reward")
+                deposit = try LedgerCBOR.uint(parts[1], "DState deposit")
+            } else {
+                reward  = 0
+                deposit = 0
+            }
+            pool = try LedgerCBOR.strictMaybe(elems[2], "DState pool")
+            drep = try LedgerCBOR.strictMaybe(elems[3], "DState DRep")
+        } else {
+            // [reward, deposit, pool / null, drep / null]
+            reward  = try LedgerCBOR.uint(elems[0], "DState reward")
+            deposit = try LedgerCBOR.uint(elems[1], "DState deposit")
+            pool = (elems[2] == .null) ? nil : elems[2]
+            drep = (elems[3] == .null) ? nil : elems[3]
         }
+        return UMapEntry(
+            credential: credential,
+            reward: reward,
+            deposit: deposit,
+            poolOperator: try pool.map { try PoolOperator(from: $0) },
+            drep: try drep.map { try DRep(from: $0) }
+        )
     }
 }
 
@@ -301,7 +308,8 @@ extension DState: Hashable {
 
 /// Stake pool registration state.
 ///
-/// Wire format: a 4- or 5-element CBOR list:
+/// The ledger writes it in one of two layouts, by version. The first has 4 elements
+/// (a fifth, `vrfKeyHashes`, is accepted):
 /// ```
 /// [stakePools, futureStakePools, retiring, deposits, vrfKeyHashes?]
 /// ```
@@ -310,10 +318,18 @@ extension DState: Hashable {
 /// - `futureStakePools`: `{ poolKeyHash → PoolParams }` — pending parameter updates.
 /// - `retiring`:        `{ poolKeyHash → epochNo }` — pools with filed retirement.
 /// - `deposits`:        `{ poolKeyHash → coin }` — pool registration deposits.
-/// - `vrfKeyHashes`:    `{ poolKeyHash → bytes(32) }` — VRF key hashes (Conway+, optional).
+/// - `vrfKeyHashes`:    `{ poolKeyHash → bytes(32) }` — VRF key hashes (optional).
+///
+/// Newer ledger versions keep the deposit in a record per pool:
+/// ```
+/// [vrfKeyHashCounts, poolStates, futureStakePools, retiring, ...]
+/// ```
+/// That record does not hold complete `PoolParams` in every version, so it is kept in
+/// ``poolStates`` as the node sent it, and ``stakePools`` is empty. ``deposits``,
+/// ``retiring`` and ``vrfKeyHashes`` are filled for both layouts.
 public struct PState: Serializable {
 
-    /// Currently registered pool parameters.
+    /// Currently registered pool parameters. Empty when the node sent ``poolStates``.
     public let stakePools: [PoolOperator: PoolParams]
     /// Pending pool parameter updates for the next epoch.
     public let futureStakePools: [PoolOperator: PoolParams]
@@ -323,6 +339,12 @@ public struct PState: Serializable {
     public let deposits: [PoolOperator: UInt64]
     /// VRF verification key hashes per pool (Conway+).
     public let vrfKeyHashes: [PoolOperator: VrfKeyHash]
+    /// Registered pools in the newer layout: the ledger's record for each pool, as sent.
+    public let poolStates: [PoolOperator: Primitive]
+    /// Pending updates that the node sent as such records and not as `PoolParams`.
+    public let futurePoolStates: [PoolOperator: Primitive]
+    /// The whole state as the node sent it, when it used the newer layout.
+    public let rawState: Primitive?
 
     public init(
         stakePools: [PoolOperator: PoolParams] = [:],
@@ -336,6 +358,9 @@ public struct PState: Serializable {
         self.retiring = retiring
         self.deposits = deposits
         self.vrfKeyHashes = vrfKeyHashes
+        self.poolStates = [:]
+        self.futurePoolStates = [:]
+        self.rawState = nil
     }
 
     public init(from primitive: Primitive) throws {
@@ -343,6 +368,48 @@ public struct PState: Serializable {
             throw LedgerStateDecodingError.unexpectedFormat(
                 "PState: expected [stakePools, futureStakePools, retiring, deposits, vrfKeyHashes?]")
         }
+        if try Self.isPerPoolLayout(f) {
+            var states: [PoolOperator: Primitive] = [:]
+            var poolDeposits: [PoolOperator: UInt64] = [:]
+            var vrfs: [PoolOperator: VrfKeyHash] = [:]
+            for (key, value) in try Self.mapPairs(f[1], label: "poolStates") {
+                let pool = try PoolOperator(from: key)
+                // [vrf, pledge, cost, margin, account, owners, relays, metadata, deposit, ...];
+                // the 11-element record has a BLS key after the VRF hash.
+                guard case .list(let record) = value, (9...11).contains(record.count) else {
+                    throw LedgerStateDecodingError.unexpectedFormat(
+                        "PState: unknown form of a pool state: \(value)")
+                }
+                states[pool] = value
+                vrfs[pool] = try VrfKeyHash(from: record[0])
+                poolDeposits[pool] = try LedgerCBOR.uint(
+                    record[record.count == 11 ? 9 : 8], "PState pool deposit")
+            }
+            var futureParams: [PoolOperator: PoolParams] = [:]
+            var futureStates: [PoolOperator: Primitive] = [:]
+            for (key, value) in try Self.mapPairs(f[2], label: "futureStakePools") {
+                let pool = try PoolOperator(from: key)
+                // Parameters start with the 28-byte pool id, a pool state with
+                // the 32-byte VRF key hash.
+                if case .list(let record) = value, case .bytes(let id)? = record.first, id.count == 32 {
+                    futureStates[pool] = value
+                } else {
+                    futureParams[pool] = try PoolParams(from: value)
+                }
+            }
+            stakePools       = [:]
+            futureStakePools = futureParams
+            retiring         = try Self.parseUIntMap(f[3], label: "retiring")
+            deposits         = poolDeposits
+            vrfKeyHashes     = vrfs
+            poolStates       = states
+            futurePoolStates = futureStates
+            rawState         = primitive
+            return
+        }
+        poolStates       = [:]
+        futurePoolStates = [:]
+        rawState         = nil
         stakePools      = try Self.parsePoolParamsMap(f[0], label: "stakePools")
         futureStakePools = try Self.parsePoolParamsMap(f[1], label: "futureStakePools")
         retiring        = try Self.parseUIntMap(f[2], label: "retiring")
@@ -350,7 +417,20 @@ public struct PState: Serializable {
         vrfKeyHashes    = f.count > 4 ? (try Self.parseVrfMap(f[4], label: "vrfKeyHashes")) : [:]
     }
 
+    /// Whether the state has the newer layout, which starts with a count per VRF key hash.
+    ///
+    /// The ledger fills that map only from protocol version 11 on. While it is empty, a
+    /// registered pool in the second map settles it: the older layout has pending
+    /// updates there, and a pool has to be registered first.
+    private static func isPerPoolLayout(_ f: [Primitive]) throws -> Bool {
+        if let (_, value) = try mapPairs(f[0], label: "first map").first {
+            return value.integerValue != nil
+        }
+        return try !mapPairs(f[1], label: "second map").isEmpty
+    }
+
     public func toPrimitive() throws -> Primitive {
+        if let rawState { return rawState }
         let spPairs: [(Primitive, Primitive)] = try stakePools.map { (k, v) in
             (try k.toPrimitive(), try v.toPrimitive())
         }
@@ -367,11 +447,11 @@ public struct PState: Serializable {
             (try $0.toPrimitive(), $1.toPrimitive())
         }
         return .list([
-            .frozenDict(Dictionary(uniqueKeysWithValues: spPairs)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: fspPairs)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: retPairs)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: depPairs)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: vrfPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(spPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(fspPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(retPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(depPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(vrfPairs)),
         ])
     }
 
@@ -384,6 +464,12 @@ public struct PState: Serializable {
         dict[.string("retiring")]         = try Self.poolDict(retiring)         { .uint(UInt64($0)) }
         dict[.string("deposits")]         = try Self.poolDict(deposits)         { .uint(UInt64($0)) }
         dict[.string("vrfKeyHashes")]     = try Self.poolDict(vrfKeyHashes)     { try $0.toDict() }
+        if !poolStates.isEmpty {
+            dict[.string("poolStates")] = try Self.poolDict(poolStates) { $0 }
+        }
+        if !futurePoolStates.isEmpty {
+            dict[.string("futurePoolStates")] = try Self.poolDict(futurePoolStates) { $0 }
+        }
         return .orderedDict(dict)
     }
 
@@ -395,7 +481,7 @@ public struct PState: Serializable {
         for (k, v) in map {
             pairs.append((.string(try k.toBech32()), try encode(v)))
         }
-        return .frozenDict(Dictionary(uniqueKeysWithValues: pairs))
+        return .frozenDict(try LedgerCBOR.dictionary(pairs))
     }
 
     private static func parsePoolParamsMap(
@@ -451,7 +537,7 @@ public struct PState: Serializable {
 
 extension PState: Equatable {
     public static func == (lhs: PState, rhs: PState) -> Bool {
-        lhs.retiring == rhs.retiring && lhs.deposits == rhs.deposits
+        lhs.retiring == rhs.retiring && lhs.deposits == rhs.deposits && lhs.rawState == rhs.rawState
     }
 }
 
@@ -467,7 +553,7 @@ extension PState: Hashable {
 ///
 /// Wire format: a 2-element CBOR list `[tag, value]`:
 /// - `[0, hot_credential]` = `HotCredential` — the cold key has authorized this hot key.
-/// - `[1, anchor_or_null]` = `Resigned` — the member resigned (with optional anchor).
+/// - `[1, [anchor?]]` = `Resigned` — the member resigned (with optional anchor).
 public enum CommitteeAuthorization: Sendable {
     /// Hot credential that has been authorized by this cold key.
     case hotCredential(CommitteeHotCredential)
@@ -533,7 +619,7 @@ extension CommitteeStateEntry: Hashable {
 ///
 /// - `drepsMap`: `{ DRepCredential → [expiry, anchor?, deposit] }` — same encoding as
 ///   `GetDRepState` query.
-/// - `committeeState`: `{ CommitteeColdCredential → [0, hot_cred] | [1, anchor?] }`.
+/// - `committeeState`: `{ CommitteeColdCredential → [0, hot_cred] | [1, [anchor?]] }`.
 /// - `numDormantEpochs`: `UInt64` — epochs without an enacted governance proposal.
 public struct VState: Serializable {
 
@@ -576,17 +662,13 @@ public struct VState: Serializable {
             case .hotCredential(let cred):
                 value = .list([.uint(0), try cred.toPrimitive()])
             case .resigned(let anchor):
-                if let a = anchor {
-                    value = .list([.uint(1), .list([.string(a.url), .bytes(a.dataHash)])])
-                } else {
-                    value = .list([.uint(1), .null])
-                }
+                value = .list([.uint(1), .list(try anchor.map { [try $0.toPrimitive()] } ?? [])])
             }
             committeePairs.append((key, value))
         }
         return .list([
             drepMap,
-            .frozenDict(Dictionary(uniqueKeysWithValues: committeePairs)),
+            .frozenDict(try LedgerCBOR.dictionary(committeePairs)),
             .uint(UInt64(numDormantEpochs)),
         ])
     }
@@ -616,39 +698,14 @@ public struct VState: Serializable {
                 let hotCred = try CommitteeHotCredential(from: elems[1])
                 auth = .hotCredential(hotCred)
             case 1:
-                let anchor: LedgerAnchor? = try Self.parseAnchorOrNull(elems[1])
+                let anchor = try LedgerCBOR.strictMaybe(elems[1], "VState resignation anchor")
+                    .map { try LedgerAnchor(from: $0) }
                 auth = .resigned(anchor)
             default:
                 throw LedgerStateDecodingError.unexpectedFormat(
                     "VState: unknown CommitteeAuthorization tag \(tag)")
             }
             return CommitteeStateEntry(coldCredential: coldCred, authorization: auth)
-        }
-    }
-
-    private static func parseAnchorOrNull(_ p: Primitive) throws -> LedgerAnchor? {
-        switch p {
-        case .null: return nil
-        case .list(let elems) where elems.isEmpty: return nil
-        case .list(let elems) where elems.count >= 2:
-            let url: String
-            switch elems[0] {
-            case .string(let s): url = s
-            default:
-                throw LedgerStateDecodingError.unexpectedFormat(
-                    "VState: anchor URL must be a string")
-            }
-            let dataHash: Data
-            switch elems[1] {
-            case .bytes(let d): dataHash = d
-            case .byteArray(let b): dataHash = Data(b)
-            default:
-                throw LedgerStateDecodingError.unexpectedFormat(
-                    "VState: anchor hash must be bytes")
-            }
-            return LedgerAnchor(url: url, dataHash: dataHash)
-        default:
-            return nil
         }
     }
 
@@ -685,7 +742,7 @@ extension VState: Hashable {
 /// Contains the full `DState` (stake credential accounts), `PState` (pool registrations),
 /// and `VState` (governance/DRep/committee state).
 ///
-/// Wire format: a 3-element CBOR list `[DState, PState, VState]`.
+/// Wire format: a 3-element CBOR list `[VState, PState, DState]`.
 public struct CertState: Serializable {
 
     /// Stake credential accounts, rewards, and delegations (unified map).
@@ -704,18 +761,18 @@ public struct CertState: Serializable {
     public init(from primitive: Primitive) throws {
         guard case .list(let f) = primitive, f.count >= 3 else {
             throw LedgerStateDecodingError.unexpectedFormat(
-                "CertState: expected [DState, PState, VState]")
+                "CertState: expected [VState, PState, DState]")
         }
-        dstate = try DState(from: f[0])
+        vstate = try VState(from: f[0])
         pstate = try PState(from: f[1])
-        vstate = try VState(from: f[2])
+        dstate = try DState(from: f[2])
     }
 
     public func toPrimitive() throws -> Primitive {
         .list([
-            try dstate.toPrimitive(),
-            try pstate.toPrimitive(),
             try vstate.toPrimitive(),
+            try pstate.toPrimitive(),
+            try dstate.toPrimitive(),
         ])
     }
 }

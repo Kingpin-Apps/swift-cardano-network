@@ -93,34 +93,7 @@ public struct PoolRewardInfo: Serializable {
     }
 
     private static func readFraction(_ prim: Primitive, label: String) throws -> Fraction {
-        if case .unitInterval(let ui) = prim {
-            return Fraction(numerator: Int64(ui.numerator), denominator: Int64(ui.denominator))
-        }
-        if case .cborTag(let tag) = prim, tag.tag == 30,
-           case .list(let elems) = tag.value, elems.count == 2 {
-            return Fraction(
-                numerator: try readInt(elems[0], label: "\(label).numerator"),
-                denominator: try readInt(elems[1], label: "\(label).denominator")
-            )
-        }
-        if case .list(let elems) = prim, elems.count == 2 {
-            return Fraction(
-                numerator: try readInt(elems[0], label: "\(label).numerator"),
-                denominator: try readInt(elems[1], label: "\(label).denominator")
-            )
-        }
-        throw LedgerStateDecodingError.unexpectedFormat(
-            "PoolRewardInfo: expected rational for \(label), got \(prim)")
-    }
-
-    private static func readInt(_ prim: Primitive, label: String) throws -> Int64 {
-        switch prim {
-        case .int(let v): return v
-        case .uint(let v): return Int64(v)
-        default:
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "PoolRewardInfo: expected integer for \(label)")
-        }
+        try LedgerCBOR.fraction(prim, "PoolRewardInfo: \(label)")
     }
 }
 
@@ -260,7 +233,7 @@ public struct RewardProvenance: Serializable {
         }
         return .list([
             .uint(UInt64(slotsPerEpoch)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: blocksPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(blocksPairs)),
             .uint(UInt64(maxBlockBodySize)),
             .uint(UInt64(maxBlockHeaderSize)),
             .uint(UInt64(maxLovelaceSupply)),
@@ -273,8 +246,8 @@ public struct RewardProvenance: Serializable {
             .uint(UInt64(rewardPot)),
             .uint(UInt64(deltaR1)),
             .uint(UInt64(deltaR2)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: poolsPairs)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: desirePairs)),
+            .frozenDict(try LedgerCBOR.dictionary(poolsPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(desirePairs)),
         ])
     }
 
@@ -382,33 +355,6 @@ public struct RewardProvenance: Serializable {
     }
 
     private static func readFraction(_ prim: Primitive, label: String) throws -> Fraction {
-        if case .unitInterval(let ui) = prim {
-            return Fraction(numerator: Int64(ui.numerator), denominator: Int64(ui.denominator))
-        }
-        if case .cborTag(let tag) = prim, tag.tag == 30,
-           case .list(let elems) = tag.value, elems.count == 2 {
-            return Fraction(
-                numerator: try readInt(elems[0], label: "\(label).numerator"),
-                denominator: try readInt(elems[1], label: "\(label).denominator")
-            )
-        }
-        if case .list(let elems) = prim, elems.count == 2 {
-            return Fraction(
-                numerator: try readInt(elems[0], label: "\(label).numerator"),
-                denominator: try readInt(elems[1], label: "\(label).denominator")
-            )
-        }
-        throw LedgerStateDecodingError.unexpectedFormat(
-            "RewardProvenance: expected rational for \(label), got \(prim)")
-    }
-
-    private static func readInt(_ prim: Primitive, label: String) throws -> Int64 {
-        switch prim {
-        case .int(let v): return v
-        case .uint(let v): return Int64(v)
-        default:
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "RewardProvenance: expected integer for \(label)")
-        }
+        try LedgerCBOR.fraction(prim, "RewardProvenance: \(label)")
     }
 }

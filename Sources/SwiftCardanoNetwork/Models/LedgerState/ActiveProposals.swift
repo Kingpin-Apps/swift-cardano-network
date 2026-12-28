@@ -17,10 +17,7 @@ public struct ActiveProposals: Serializable {
     }
 
     public init(from primitive: Primitive) throws {
-        guard case .list(let elems) = primitive else {
-            throw LedgerStateDecodingError.unexpectedFormat("ActiveProposals: expected list")
-        }
-        proposals = try elems.map { try GovernanceProposal(from: $0) }
+        proposals = try LedgerCBOR.elements(primitive, "ActiveProposals").map { try GovernanceProposal(from: $0) }
     }
 
     public func toPrimitive() throws -> Primitive {

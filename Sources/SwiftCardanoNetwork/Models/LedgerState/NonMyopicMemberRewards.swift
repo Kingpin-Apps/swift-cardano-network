@@ -92,7 +92,7 @@ public struct NonMyopicMemberRewards: Serializable {
             }
             pairs.append((keyPrim, .uint(UInt64(entry.rewards))))
         }
-        return .frozenDict(Dictionary(uniqueKeysWithValues: pairs))
+        return .frozenDict(try LedgerCBOR.dictionary(pairs))
     }
 
     public func hash(into hasher: inout Hasher) {

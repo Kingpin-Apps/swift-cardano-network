@@ -14,25 +14,7 @@ public struct StakePools: Serializable {
     }
 
     public init(from primitive: Primitive) throws {
-        var elements: [Primitive]
-        switch primitive {
-        case .list(let l):
-            elements = l
-        case .frozenList(let l):
-            elements = l
-        case .frozenSet(let s):
-            elements = Array(s)
-        case .cborTag(let tag):
-            // Tag-258 semantic set — skip the tag and read the inner array
-            if case .list(let l) = tag.value {
-                elements = l
-            } else {
-                throw LedgerStateDecodingError.unexpectedFormat("StakePools: unexpected tag value")
-            }
-        default:
-            throw LedgerStateDecodingError.unexpectedFormat("StakePools: expected list or set, got \(primitive)")
-        }
-        poolOperators = try elements.map { try PoolOperator(from: $0) }
+        poolOperators = try LedgerCBOR.elements(primitive, "StakePools").map { try PoolOperator(from: $0) }
     }
 
     public func toPrimitive() throws -> Primitive {

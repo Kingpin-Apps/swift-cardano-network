@@ -251,8 +251,9 @@ public struct ChainSyncCodec: ProtocolCodec, Sendable {
     /// Two outer formats are supported:
     ///
     /// - **NtC (node-to-client)** — the whole wrapped block is an outer tag-24:
-    ///   `#6.24(bstr)` where `bstr` = CBOR of `[era, #6.24(block_bytes)]`.
-    ///   The outer tag-24 is stripped first, then the inner array is parsed.
+    ///   `#6.24(bstr)` where `bstr` = CBOR of `[tag, block]`.
+    ///   The outer tag-24 is stripped first, then the inner array is parsed, and
+    ///   the block tag is converted to the era index.
     ///
     /// - **NtN (node-to-node)** — the wrapped block is a plain 2-element array:
     ///   `[era, encodedHeader]` where `encodedHeader` may be a tag-24 byte
@@ -262,14 +263,21 @@ public struct ChainSyncCodec: ProtocolCodec, Sendable {
             throw CBORError.truncated
         }
 
-        // NtC: outer tag-24 wraps the entire [era, encodedBlock] structure.
+        // NtC: outer tag-24 wraps the entire [tag, block] structure.
         if outerMajor == CBORLite.majorTag {
             let tagNum = try CBORLite.readTag(from: &buf)
             guard tagNum == 24 else { throw CBORError.unexpectedTag(tagNum) }
             var innerBuf = try CBORLite.readByteStringBuffer(from: &buf)
+            let start = innerBuf
             do {
-                return try parseWrappedBlockArray(
+                let block = try parseWrappedBlockArray(
                     from: &innerBuf, maxDepth: CBORLite.maxNestingDepth)
+                // Here the first element is the block tag, not the era index.
+                let length = innerBuf.readerIndex - start.readerIndex
+                guard let tagged = start.getSlice(at: start.readerIndex, length: length) else {
+                    throw CBORError.incompleteEmbeddedValue
+                }
+                return try RawBlock(blockTag: block.era, block: block.rawCBOR, tagged: tagged)
             } catch CBORError.truncated {
                 // The byte string is complete, so the bytes missing inside it never
                 // arrive. Do not let the driver wait for them.
@@ -282,7 +290,8 @@ public struct ChainSyncCodec: ProtocolCodec, Sendable {
             from: &buf, maxDepth: CBORLite.maxHeaderNestingDepth)
     }
 
-    /// Parse `[era, encodedBlock]` and return a `RawBlock`.
+    /// Parse `[era, encodedBlock]` and return a `RawBlock` with the first element as
+    /// it was sent.
     ///
     /// `encodedBlock` may be:
     /// - CBOR tag 24 wrapping a byte string (Shelley+ full blocks or headers)

@@ -31,7 +31,7 @@ public struct DRepStateEntry: Serializable {
         default:
             throw LedgerStateDecodingError.unexpectedFormat("DRepStateEntry: expected uint expiry")
         }
-        anchor = (f[2] == .null) ? nil : (try? LedgerAnchor(from: f[2]))
+        anchor = (f[2] == .null) ? nil : try LedgerAnchor(from: f[2])
         switch f[3] {
         case .uint(let u):              deposit = UInt64(u)
         case .int(let i) where i >= 0:  deposit = UInt64(i)
@@ -77,14 +77,7 @@ public struct DRepState: Serializable {
     }
 
     public init(from primitive: Primitive) throws {
-        let pairs: [(Primitive, Primitive)]
-        switch primitive {
-        case .dict(let d): pairs = Array(d)
-        case .orderedDict(let d): pairs = d.map { ($0.key, $0.value) }
-        default:
-            throw LedgerStateDecodingError.unexpectedFormat("DRepState: expected map")
-        }
-        entries = try pairs.map { (key, value) in
+        entries = try LedgerCBOR.pairs(primitive, "DRepState").map { (key, value) in
             guard case .list(let elems) = value, elems.count >= 3 else {
                 throw LedgerStateDecodingError.unexpectedFormat("DRepState: expected [expiry, anchor?, deposit, ...]")
             }
@@ -111,7 +104,7 @@ public struct DRepState: Serializable {
             let value = Primitive.list([.uint(UInt64(entry.expiry)), anchorPrim, .uint(UInt64(entry.deposit))])
             pairs.append((key, value))
         }
-        return .frozenDict(Dictionary(uniqueKeysWithValues: pairs))
+        return .frozenDict(try LedgerCBOR.dictionary(pairs))
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -133,12 +126,7 @@ public struct DRepState: Serializable {
 
     // StrictMaybe Anchor: [] = Nothing (nil), [anchor] = Just (some)
     private static func parseMaybeAnchor(from p: Primitive) throws -> LedgerAnchor? {
-        guard case .list(let elems) = p else {
-            if p == .null { return nil }
-            return nil
-        }
-        guard let anchorPrim = elems.first else { return nil }
-        return try parseAnchor(from: anchorPrim)
+        try LedgerCBOR.strictMaybe(p, "DRepState anchor").map { try parseAnchor(from: $0) }
     }
 
     private static func parseAnchor(from p: Primitive) throws -> LedgerAnchor {

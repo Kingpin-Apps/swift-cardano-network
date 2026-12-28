@@ -183,6 +183,43 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
     }
 }
 
+// MARK: - LocalTxMonitor
+
+@Suite("Mempool calls leave the protocol idle") struct MempoolExchangeTests {
+
+    @Test("overlapping and cancelled calls get their own answers")
+    func overlapping() async throws {
+        try await ManualPeer.withLocalNode { connection, peer in
+            let client = connection.txMonitor
+            let first = Task { try await client.sizes() }
+            try await peer.waitFor(1, ID.localTxMonitor)
+            let second = Task { try await client.sizes() }
+            // Let the second call take its place behind the first.
+            try await Task.sleep(for: .milliseconds(30))
+            first.cancel()
+            await #expect(throws: CancellationError.self) { _ = try await first.value }
+            let count = Locked(0)
+            @Sendable func answer(_ payload: [UInt8]) -> [[UInt8]] {
+                switch payload[1] {
+                case 1: return [hexBytes("82 02 07")]
+                case 9:
+                    let number = count.withLock { count in
+                        count += 1
+                        return UInt8(count)
+                    }
+                    return [hexBytes("82 0a 83 01 02") + [number]]
+                default: return []
+                }
+            }
+            peer.answer { answer($0.payload) }
+            try await peer.send(hexBytes("82 02 07"), ID.localTxMonitor)
+            // The first call's answer was number 1.
+            #expect(try await second.value.numberOfTxs == 2)
+            #expect(peer.received(ID.localTxMonitor).map { $0[1] }.prefix(6) == [1, 9, 3, 1, 9, 3])
+        }
+    }
+}
+
 // MARK: - BlockFetch
 
 @Suite("BlockFetch answers") struct BlockFetchAnswerTests {
@@ -281,15 +318,8 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
         block.eraIndex == 0 ? block.bytes : Array(block.bytes[2...])
     }
 
-    /// The form that the typed fetch reads: `[era, 24(block)]`.
-    private func message(_ era: UInt64, _ content: [UInt8]) throws -> [UInt8] {
-        var body = ByteBuffer()
-        CBORLite.writeArrayHeader(count: 2, into: &body)
-        CBORLite.writeUInt(era, into: &body)
-        CBORLite.writeTag(24, into: &body)
-        CBORLite.writeByteString(content, into: &body)
-        return try blockMessage(Array(body.readableBytesView))
-    }
+    /// The answer with a recorded block, as a node sends it.
+    private func message(_ block: RecordedBlock) throws -> [UInt8] { try blockMessage(block.bytes) }
 
     private func typedFetch(
         _ blocks: [[UInt8]], from: SwiftCardanoNetwork.Point, to: SwiftCardanoNetwork.Point
@@ -310,7 +340,7 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
         arguments: [RecordedBlock.shelley, .mary, .alonzo, .babbage, .conway])
     func genuineBlock(block: RecordedBlock) async throws {
         let point = try location(block)
-        let answer = try message(block.eraIndex, content(block))
+        let answer = try message(block)
         #expect(try await typedFetch([answer], from: point, to: point) == nil)
         #expect(try await typedFetch([answer], from: .origin, to: point) == nil)
     }
@@ -318,7 +348,7 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
     @Test("another block is refused")
     func otherBlock() async throws {
         let wanted = try location(.conway)
-        let answer = try message(RecordedBlock.babbage.eraIndex, content(.babbage))
+        let answer = try message(RecordedBlock.babbage)
         guard case BlockFetchError.unexpectedBlock(index: 0)? =
             try await typedFetch([answer], from: wanted, to: wanted)
         else { Issue.record("expected unexpectedBlock"); return }
@@ -326,7 +356,7 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
 
     @Test("blocks that do not follow each other are refused")
     func unlinkedBlocks() async throws {
-        let answers = try [RecordedBlock.babbage, .conway].map { try message($0.eraIndex, content($0)) }
+        let answers = try [RecordedBlock.babbage, .conway].map { try message($0) }
         guard case BlockFetchError.unexpectedBlock(index: 1)? =
             try await typedFetch(answers, from: try location(.babbage), to: try location(.conway))
         else { Issue.record("expected unexpectedBlock"); return }
@@ -340,12 +370,12 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
             return try CBORLite.readArray(from: &buffer) { try CBORLite.readValueBuffer(from: &$0) }
         }
         let wanted = try location(.conway)
-        var forged: [UInt8] = [0x85]
+        var forged: [UInt8] = [0x82, 0x07, 0x85]
         for part in try [parts(.conway)[0]] + parts(.conwayLargeIntegers)[1...] {
             forged += Array(part.readableBytesView)
         }
         guard case BlockFetchError.invalidBody(index: 0)? =
-            try await typedFetch([try message(6, forged)], from: wanted, to: wanted)
+            try await typedFetch([try blockMessage(forged)], from: wanted, to: wanted)
         else { Issue.record("expected invalidBody"); return }
     }
 
@@ -358,7 +388,7 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
         }
         let slot = block.header.absoluteSlot()
         let hash = Array(try block.hash())
-        let answer = try message(0, content)
+        let answer = try message(.byronMain)
         let point = SwiftCardanoNetwork.Point.blockPoint(slot: slot, hash: hash)
         #expect(try await typedFetch([answer], from: point, to: point) == nil)
         let wrong = SwiftCardanoNetwork.Point.blockPoint(slot: slot + 1, hash: hash)
@@ -388,7 +418,7 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
         header[3] = join(consensus)
         content[0] = join(header)
         block[1] = join(content)
-        let answer = try message(0, Array(join(block).readableBytesView))
+        let answer = try blockMessage(Array(join(block).readableBytesView))
         guard case BlockFetchError.unexpectedBlock(index: 0)? =
             try await typedFetch([answer], from: point(1), to: point(1))
         else { Issue.record("expected unexpectedBlock"); return }

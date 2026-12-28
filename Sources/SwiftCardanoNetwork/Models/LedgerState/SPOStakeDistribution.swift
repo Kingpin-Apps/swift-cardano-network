@@ -71,7 +71,7 @@ public struct SPOStakeDistribution: Serializable {
         for entry in entries {
             pairs.append((try entry.poolOperator.toPrimitive(), .uint(UInt64(entry.stake))))
         }
-        return .frozenDict(Dictionary(uniqueKeysWithValues: pairs))
+        return .frozenDict(try LedgerCBOR.dictionary(pairs))
     }
 
     public func hash(into hasher: inout Hasher) {

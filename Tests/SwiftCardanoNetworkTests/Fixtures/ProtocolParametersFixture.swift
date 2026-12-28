@@ -1,0 +1,47 @@
+/// Conway protocol parameters as the ledger writes them: a list of 31 elements.
+enum ProtocolParametersFixture {
+
+    /// The parameters, whose cost models are Plutus V1 and V3.
+    static var bytes: [UInt8] {
+        hexBytes(before) + [0xA2] + hexBytes(costModels) + hexBytes(after)
+    }
+
+    /// The same parameters with the cost model of a fourth language: the 30 values
+    /// 7000 to 7029, in a list of indefinite length.
+    static var bytesWithLanguage3: [UInt8] {
+        var bytes = hexBytes(before) + [0xA3] + hexBytes(costModels)
+        bytes += [0x03, 0x9F]
+        for value in UInt16(7000)..<7030 {
+            bytes += [0x19, UInt8(value >> 8), UInt8(value & 0xFF)]
+        }
+        return bytes + [0xFF] + hexBytes(after)
+    }
+
+    /// The parameters with the cost model of language 3 alone.
+    static var bytesWithOnlyLanguage3: [UInt8] {
+        hexBytes(before) + hexBytes("a1 03 82 19 1b58 19 1b59") + hexBytes(after)
+    }
+
+    private static let before = """
+        981f182c1a00025ef51a0001600019400019044c1a001e84801a1dcd6500121901f4d81e82030ad81e82031903e8d81e\
+        820105820a001a0a21fe801910d6
+        """
+
+    private static let costModels = """
+        009f222120000102030405060708090a0b0c0d0e0f101112131415161718181819181a181b181c181d181e181f182018\
+        2118221823182418251826182718281829182a182b182c182d182e182f18301831183218331834183518361837183818\
+        39183a183b183c183d183e183f1840184118421843184418451846184718481849184a184b184c184d184e184f185018\
+        5118521853185418551856185718581859185a185b185c185d185e185f18601861186218631864186518661867186818\
+        69186a186b186c186d186e186f1870187118721873187418751876187718781879187a187b187c187d187e187f188018\
+        8118821883188418851886188718881889188a188b188c188d188e188f18901891189218931894189518961897189818\
+        99189a189b189c189d189e189f18a018a118a2ff0294001903e81907d0190bb8190fa0191388191770191b58191f4019\
+        2328192710192af8192ee01932c81936b0193a98193e80194268194650194a38
+        """
+
+    private static let after = """
+        82d81e82190241192710d81e821902d11a00989680821a00d59f801b00000002540be400821a03b20b801b00000004a8\
+        17c80019138818960385d81e8218331864d81e8218331864d81e8218331864d81e8218331864d81e82183318648ad81e\
+        8218431864d81e8218431864d81e820305d81e820304d81e820305d81e8218431864d81e8218431864d81e8218431864\
+        d81e820304d81e8218431864071892061b000000174876e8001a1dcd650014d81e820f01
+        """
+}

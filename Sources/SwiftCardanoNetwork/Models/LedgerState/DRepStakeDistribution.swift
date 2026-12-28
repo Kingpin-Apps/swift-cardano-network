@@ -73,7 +73,7 @@ public struct DRepStakeDistribution: Serializable {
             let key = try entry.drep.toPrimitive()
             pairs.append((key, .uint(UInt64(entry.stake))))
         }
-        return .frozenDict(Dictionary(uniqueKeysWithValues: pairs))
+        return .frozenDict(try LedgerCBOR.dictionary(pairs))
     }
 
     public func hash(into hasher: inout Hasher) {

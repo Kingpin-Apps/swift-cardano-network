@@ -150,6 +150,14 @@ public struct SnapshotPoolParamEntry: Serializable {
 /// - `stakeVMap`:       `{ StakeCredential → Lovelace }` — active stake per credential.
 /// - `delegationsVMap`: `{ StakeCredential → bytes(28) }` — pool key hash per delegator.
 /// - `poolParamsVMap`:  `{ bytes(28) → PoolParams }` — registered pool parameters.
+///
+/// Newer ledger versions join the first two maps and send a 2-element list:
+/// ```
+/// [activeStakeVMap, poolSnapshotsVMap]
+/// ```
+/// - `activeStakeVMap`:   `{ StakeCredential → [Lovelace, bytes(28)] }` — read into
+///   ``stake`` and ``delegations``.
+/// - `poolSnapshotsVMap`: `{ bytes(28) → pool snapshot }` — kept in ``poolSnapshots``.
 public struct StakeSnapshot: Serializable {
 
     /// Stake distribution at this snapshot: credential → lovelace.
@@ -159,16 +167,24 @@ public struct StakeSnapshot: Serializable {
     public let delegations: [SnapshotDelegationEntry]
 
     /// Pool parameters at this snapshot: pool key hash → PoolParams.
+    ///
+    /// Empty when the node sent the newer form, which has ``poolSnapshots`` instead.
     public let poolParams: [SnapshotPoolParamEntry]
+
+    /// The per-pool records of the newer form, as the node sent them. They do not hold
+    /// complete `PoolParams`. Empty when the node sent ``poolParams``.
+    public let poolSnapshots: [PoolOperator: Primitive]
 
     public init(
         stake: [SnapshotStakeEntry] = [],
         delegations: [SnapshotDelegationEntry] = [],
-        poolParams: [SnapshotPoolParamEntry] = []
+        poolParams: [SnapshotPoolParamEntry] = [],
+        poolSnapshots: [PoolOperator: Primitive] = [:]
     ) {
         self.stake       = stake
         self.delegations = delegations
         self.poolParams  = poolParams
+        self.poolSnapshots = poolSnapshots
     }
 
     public init(from primitive: Primitive) throws {
@@ -176,13 +192,44 @@ public struct StakeSnapshot: Serializable {
             throw LedgerStateDecodingError.unexpectedFormat(
                 "StakeSnapshot: expected list, got \(primitive)")
         }
-        // Lenient: fall back to empty when elements are missing (e.g. unit tests or pre-Conway).
-        stake       = f.count > 0 ? (try? Self.parseStakeMap(f[0])) ?? [] : []
-        delegations = f.count > 1 ? (try? Self.parseDelegationsMap(f[1])) ?? [] : []
-        poolParams  = f.count > 2 ? (try? Self.parsePoolParamsMap(f[2])) ?? [] : []
+        switch f.count {
+        case 3:
+            stake         = try Self.parseStakeMap(f[0])
+            delegations   = try Self.parseDelegationsMap(f[1])
+            poolParams    = try Self.parsePoolParamsMap(f[2])
+            poolSnapshots = [:]
+        case 2:
+            let active = try Self.mapPairs(f[0], label: "activeStakeVMap").map { (key, value) in
+                guard case .list(let entry) = value, entry.count == 2 else {
+                    throw LedgerStateDecodingError.unexpectedFormat(
+                        "StakeSnapshot: active stake must be [lovelace, pool], got \(value)")
+                }
+                return (
+                    credential: try StakeCredential(from: key),
+                    lovelace: try Self.uint(entry[0], label: "stake lovelace"),
+                    pool: try PoolOperator(from: entry[1])
+                )
+            }
+            stake       = active.map { SnapshotStakeEntry(credential: $0.credential, lovelace: $0.lovelace) }
+            delegations = active.map { SnapshotDelegationEntry(credential: $0.credential, poolOperator: $0.pool) }
+            poolParams  = []
+            var records: [PoolOperator: Primitive] = [:]
+            for (key, value) in try Self.mapPairs(f[1], label: "poolSnapshotsVMap") {
+                guard case .list = value else {
+                    throw LedgerStateDecodingError.unexpectedFormat(
+                        "StakeSnapshot: a pool snapshot must be a list, got \(value)")
+                }
+                records[try PoolOperator(from: key)] = value
+            }
+            poolSnapshots = records
+        default:
+            throw LedgerStateDecodingError.unexpectedFormat(
+                "StakeSnapshot: expected [stake, delegations, poolParams], got \(f.count) elements")
+        }
     }
 
     public func toPrimitive() throws -> Primitive {
+        if !poolSnapshots.isEmpty { return try activeStakePrimitive() }
         var stakePairs: [(Primitive, Primitive)] = []
         for entry in stake {
             stakePairs.append((try entry.credential.toPrimitive(), .uint(UInt64(entry.lovelace))))
@@ -196,9 +243,34 @@ public struct StakeSnapshot: Serializable {
             poolPairs.append((try entry.poolOperator.toPrimitive(), try entry.params.toPrimitive()))
         }
         return .list([
-            .frozenDict(Dictionary(uniqueKeysWithValues: stakePairs)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: delegPairs)),
-            .frozenDict(Dictionary(uniqueKeysWithValues: poolPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(stakePairs)),
+            .frozenDict(try LedgerCBOR.dictionary(delegPairs)),
+            .frozenDict(try LedgerCBOR.dictionary(poolPairs)),
+        ])
+    }
+
+    /// The newer 2-element form, which has room for ``poolSnapshots``.
+    private func activeStakePrimitive() throws -> Primitive {
+        var pools: [Primitive: Primitive] = [:]
+        for entry in delegations {
+            pools[try entry.credential.toPrimitive()] = try entry.poolOperator.toPrimitive()
+        }
+        var active: [(Primitive, Primitive)] = []
+        for entry in stake {
+            let key = try entry.credential.toPrimitive()
+            guard let pool = pools[key] else {
+                throw LedgerStateDecodingError.unexpectedFormat(
+                    "StakeSnapshot: stake without a delegation cannot be written with poolSnapshots")
+            }
+            active.append((key, .list([.uint(entry.lovelace), pool])))
+        }
+        var records: [(Primitive, Primitive)] = []
+        for (pool, record) in poolSnapshots {
+            records.append((try pool.toPrimitive(), record))
+        }
+        return .list([
+            .frozenDict(try LedgerCBOR.dictionary(active)),
+            .frozenDict(try LedgerCBOR.dictionary(records)),
         ])
     }
 
@@ -266,6 +338,7 @@ extension StakeSnapshot: Equatable {
         lhs.stake == rhs.stake
             && lhs.delegations == rhs.delegations
             && lhs.poolParams == rhs.poolParams
+            && lhs.poolSnapshots == rhs.poolSnapshots
     }
 }
 

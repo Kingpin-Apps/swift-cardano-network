@@ -80,11 +80,8 @@ public struct GovernanceProposals: Serializable {
                 "GovernanceProposals: expected list[2], got \(primitive)")
         }
         prevGovActionIds = try PrevGovActionIds(from: f[0])
-        guard case .list(let proposalList) = f[1] else {
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "GovernanceProposals: proposals must be a list")
-        }
-        proposals = try proposalList.map { try GovernanceProposal(from: $0) }
+        proposals = try LedgerCBOR.elements(f[1], "GovernanceProposals proposals")
+            .map { try GovernanceProposal(from: $0) }
     }
 
     public func toPrimitive() throws -> Primitive {
@@ -129,9 +126,7 @@ public struct PrevGovActionIds: Serializable {
     }
 
     private static func decodeStrictMaybe(_ p: Primitive) throws -> GovActionID? {
-        guard case .list(let items) = p else { return nil }
-        if items.isEmpty { return nil }
-        return try GovActionID(from: items[0])
+        try LedgerCBOR.strictMaybe(p, "PrevGovActionIds").map { try GovActionID(from: $0) }
     }
 
     private static func encodeStrictMaybe(_ id: GovActionID?) throws -> Primitive {
@@ -216,20 +211,11 @@ public struct StakePoolVote: Serializable {
 
 enum VoteHelpers {
     static func readVote(_ p: Primitive) throws -> Vote {
-        switch p {
-        case .uint(let u):
-            guard let v = Vote(rawValue: Int(u)) else {
-                throw LedgerStateDecodingError.unexpectedFormat("Vote: invalid rawValue \(u)")
-            }
-            return v
-        case .int(let i):
-            guard let v = Vote(rawValue: Int(i)) else {
-                throw LedgerStateDecodingError.unexpectedFormat("Vote: invalid rawValue \(i)")
-            }
-            return v
-        default:
-            throw LedgerStateDecodingError.unexpectedFormat("Vote: expected uint, got \(p)")
+        let raw = try LedgerCBOR.uint(p, "Vote")
+        guard let value = Int(exactly: raw), let vote = Vote(rawValue: value) else {
+            throw LedgerStateDecodingError.unexpectedFormat("Vote: invalid rawValue \(raw)")
         }
+        return vote
     }
 }
 
@@ -298,9 +284,9 @@ public struct GovernanceProposal: Serializable {
         }
         return .list([
             try govActionId.toPrimitive(),
-            .dict(Dictionary(uniqueKeysWithValues: committeePairs)),
-            .dict(Dictionary(uniqueKeysWithValues: dRepPairs)),
-            .dict(Dictionary(uniqueKeysWithValues: spoPairs)),
+            .dict(try LedgerCBOR.dictionary(committeePairs)),
+            .dict(try LedgerCBOR.dictionary(dRepPairs)),
+            .dict(try LedgerCBOR.dictionary(spoPairs)),
             try proposalProcedure.toPrimitive(),
             .uint(UInt64(proposedIn)),
             .uint(UInt64(expiresAfter)),
@@ -311,13 +297,7 @@ public struct GovernanceProposal: Serializable {
         _ p: Primitive,
         _ build: (Primitive, Primitive) throws -> T
     ) throws -> [T] {
-        let pairs: [(Primitive, Primitive)]
-        switch p {
-        case .orderedDict(let d): pairs = d.map { ($0.key, $0.value) }
-        case .dict(let d):        pairs = d.map { ($0.key, $0.value) }
-        default:                  pairs = []
-        }
-        return try pairs.map { try build($0.0, $0.1) }
+        try LedgerCBOR.pairs(p, "GovernanceProposal votes").map { try build($0.0, $0.1) }
     }
 
     private static func readUInt(_ p: Primitive, label: String) throws -> UInt64 {
@@ -388,7 +368,7 @@ public struct GovernanceCommitteeState: Serializable {
             throw LedgerStateDecodingError.unexpectedFormat(
                 "GovernanceCommitteeState: expected list[2], got \(primitive)")
         }
-        let pairs = Self.dictPairs(f[0])
+        let pairs = try LedgerCBOR.pairs(f[0], "GovernanceCommitteeState members")
         members = try pairs.map { (k, v) in
             let cred = try CommitteeColdCredential(from: k)
             let epoch: UInt64
@@ -410,28 +390,18 @@ public struct GovernanceCommitteeState: Serializable {
             pairs.append((try m.coldCred.toPrimitive(), .uint(UInt64(m.expiryEpoch))))
         }
         return .list([
-            .dict(Dictionary(uniqueKeysWithValues: pairs)),
+            .dict(try LedgerCBOR.dictionary(pairs)),
             try threshold.toPrimitive(),
         ])
     }
 
     static func fromStrictMaybe(_ p: Primitive) throws -> GovernanceCommitteeState? {
-        guard case .list(let items) = p else { return nil }
-        if items.isEmpty { return nil }
-        return try GovernanceCommitteeState(from: items[0])
+        try LedgerCBOR.strictMaybe(p, "GovernanceCommitteeState").map { try GovernanceCommitteeState(from: $0) }
     }
 
     static func toStrictMaybe(_ state: GovernanceCommitteeState?) throws -> Primitive {
         guard let state else { return .list([]) }
         return .list([try state.toPrimitive()])
-    }
-
-    private static func dictPairs(_ p: Primitive) -> [(Primitive, Primitive)] {
-        switch p {
-        case .orderedDict(let d): return d.map { ($0.key, $0.value) }
-        case .dict(let d): return d.map { ($0.key, $0.value) }
-        default: return []
-        }
     }
 }
 
@@ -476,11 +446,8 @@ public struct PulsingSnapshot: Serializable {
             throw LedgerStateDecodingError.unexpectedFormat(
                 "PulsingSnapshot: expected [proposals, drepDistr, drepStates, poolDistr]")
         }
-        guard case .list(let propList) = f[0] else {
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "PulsingSnapshot: proposals must be a list")
-        }
-        proposals             = try propList.map { try GovernanceProposal(from: $0) }
+        proposals             = try LedgerCBOR.elements(f[0], "PulsingSnapshot proposals")
+            .map { try GovernanceProposal(from: $0) }
         drepStakeDistribution = try DRepStakeDistribution(from: f[1]).entries
         drepStates            = try DRepState(from: f[2]).entries
         poolStakeDistribution = try SPOStakeDistribution(from: f[3]).entries

@@ -91,7 +91,10 @@ public struct PeerSharingCodec: ProtocolCodec, Sendable {
         case .ipv4(let addr, let port):
             CBORLite.writeArrayHeader(count: 3, into: &buf)
             CBORLite.writeUInt(0, into: &buf)
-            CBORLite.writeUInt(UInt64(addr), into: &buf)
+            // The node sends its `HostAddress`, a word in network byte order that is
+            // written as a number of its little-endian host: the first octet is the
+            // least significant byte. `PeerAddress` has it as the most significant.
+            CBORLite.writeUInt(UInt64(addr.byteSwapped), into: &buf)
             CBORLite.writeUInt(UInt64(port), into: &buf)
 
         case .ipv6(let addr, let port):
@@ -112,7 +115,7 @@ public struct PeerSharingCodec: ProtocolCodec, Sendable {
         switch kind {
         case 0:
             guard count == 3 else { throw PeerSharingError.unexpectedArrayLength(count) }
-            let addr = try readUInt32(from: &buf)
+            let addr = try readUInt32(from: &buf).byteSwapped
             let port = try readUInt16(from: &buf)
             return .ipv4(addr: addr, port: port)
 

@@ -22,6 +22,14 @@ import Metrics
 /// ```
 ///
 /// Each call acquires a snapshot → performs the query → releases the snapshot.
+/// A call that fails releases the snapshot too. If it cannot, because a reply was not
+/// read to its end, it closes the connection: the node would take the next acquire
+/// for a request to wait until the mempool changes.
+///
+/// Calls on one connection run one at a time. When a call is cancelled, its snapshot
+/// is released in the background; until then, further calls throw
+/// `ProtocolError.replyPending`.
+///
 /// Snapshot metrics are emitted as `cardano_network_mempool_tx_count` and
 /// `cardano_network_mempool_capacity_bytes`.
 public struct LocalTxMonitorClient: Sendable {
@@ -53,49 +61,43 @@ public struct LocalTxMonitorClient: Sendable {
     /// - Returns: The slot number of the snapshot and an array of raw transactions.
     /// - Throws: A `ProtocolError` on agency or state-machine violations.
     public func snapshot() async throws -> (slotNo: UInt64, txs: [MempoolTx]) {
-        let driver = makeDriver()
+        try await withSnapshot { driver, slotNo in
+            // ── Enumerate transactions ────────────────────────────────────────────
+            var txs: [MempoolTx] = []
+            while true {
+                try await driver.send(.nextTx) { state in
+                    guard let s = state as? LocalTxMonitorState else { return state }
+                    return try s.afterSend(.nextTx)
+                }
 
-        // ── Acquire ──────────────────────────────────────────────────────────
-        let slotNo = try await acquire(driver: driver)
+                let reply = try await driver.receive { msg, state in
+                    guard let s = state as? LocalTxMonitorState else { return state }
+                    return try s.afterReceive(msg)
+                }
 
-        // ── Enumerate transactions ────────────────────────────────────────────
-        var txs: [MempoolTx] = []
-        while true {
-            try await driver.send(.nextTx) { state in
-                guard let s = state as? LocalTxMonitorState else { return state }
-                return try s.afterSend(.nextTx)
+                guard case .replyNextTx(let tx) = reply else {
+                    throw ProtocolError.invalidTransition(
+                        protocol: "localTxMonitor",
+                        state: "busy",
+                        message: String(describing: reply)
+                    )
+                }
+
+                guard let tx else { break }
+                txs.append(tx)
             }
 
-            let reply = try await driver.receive { msg, state in
-                guard let s = state as? LocalTxMonitorState else { return state }
-                return try s.afterReceive(msg)
-            }
+            logger.debug("LocalTxMonitor: snapshot enumerated", metadata: [
+                "slotNo": "\(slotNo)",
+                "txCount": "\(txs.count)"
+            ])
 
-            guard case .replyNextTx(let tx) = reply else {
-                throw ProtocolError.invalidTransition(
-                    protocol: "localTxMonitor",
-                    state: "busy",
-                    message: String(describing: reply)
-                )
-            }
+            CardanoMetrics
+                .gauge(CardanoMetrics.mempoolTxCount)
+                .record(Double(txs.count))
 
-            guard let tx else { break }
-            txs.append(tx)
+            return (slotNo: slotNo, txs: txs)
         }
-
-        logger.debug("LocalTxMonitor: snapshot enumerated", metadata: [
-            "slotNo": "\(slotNo)",
-            "txCount": "\(txs.count)"
-        ])
-
-        CardanoMetrics
-            .gauge(CardanoMetrics.mempoolTxCount)
-            .record(Double(txs.count))
-
-        // ── Release ───────────────────────────────────────────────────────────
-        try await release(driver: driver)
-
-        return (slotNo: slotNo, txs: txs)
     }
 
     /// Acquire a mempool snapshot and check whether `txId` is present.
@@ -113,44 +115,40 @@ public struct LocalTxMonitorClient: Sendable {
     ///   mempool snapshot.
     /// - Throws: A `ProtocolError` on agency or state-machine violations.
     public func hasTx(_ txId: TxId) async throws -> Bool {
-        let driver = makeDriver()
+        try await withSnapshot { driver, _ in
+            for eraIndex in CardanoEraIndex.hasTxRetryOrder {
+                let msg: LocalTxMonitorMessage = .hasTx(eraIndex: eraIndex, txId: txId)
 
-        _ = try await acquire(driver: driver)
+                try await driver.send(msg) { state in
+                    guard let s = state as? LocalTxMonitorState else { return state }
+                    return try s.afterSend(msg)
+                }
 
-        for eraIndex in CardanoEraIndex.hasTxRetryOrder {
-            let msg: LocalTxMonitorMessage = .hasTx(eraIndex: eraIndex, txId: txId)
+                let reply = try await driver.receive { m, state in
+                    guard let s = state as? LocalTxMonitorState else { return state }
+                    return try s.afterReceive(m)
+                }
 
-            try await driver.send(msg) { state in
-                guard let s = state as? LocalTxMonitorState else { return state }
-                return try s.afterSend(msg)
+                guard case .replyHasTx(let present) = reply else {
+                    throw ProtocolError.invalidTransition(
+                        protocol: "localTxMonitor",
+                        state: "busy",
+                        message: String(describing: reply)
+                    )
+                }
+
+                if present {
+                    logger.debug("LocalTxMonitor: hasTx", metadata: [
+                        "present": "true",
+                        "eraIndex": "\(eraIndex)",
+                    ])
+                    return true
+                }
             }
 
-            let reply = try await driver.receive { m, state in
-                guard let s = state as? LocalTxMonitorState else { return state }
-                return try s.afterReceive(m)
-            }
-
-            guard case .replyHasTx(let present) = reply else {
-                throw ProtocolError.invalidTransition(
-                    protocol: "localTxMonitor",
-                    state: "busy",
-                    message: String(describing: reply)
-                )
-            }
-
-            if present {
-                logger.debug("LocalTxMonitor: hasTx", metadata: [
-                    "present": "true",
-                    "eraIndex": "\(eraIndex)",
-                ])
-                try await release(driver: driver)
-                return true
-            }
+            logger.debug("LocalTxMonitor: hasTx", metadata: ["present": "false"])
+            return false
         }
-
-        logger.debug("LocalTxMonitor: hasTx", metadata: ["present": "false"])
-        try await release(driver: driver)
-        return false
     }
 
     /// Acquire a mempool snapshot and return the current size metrics.
@@ -158,44 +156,40 @@ public struct LocalTxMonitorClient: Sendable {
     /// - Returns: The current `MempoolCapacity` (byte limits and transaction count).
     /// - Throws: A `ProtocolError` on agency or state-machine violations.
     public func sizes() async throws -> MempoolCapacity {
-        let driver = makeDriver()
+        try await withSnapshot { driver, _ in
+            try await driver.send(.getSizes) { state in
+                guard let s = state as? LocalTxMonitorState else { return state }
+                return try s.afterSend(.getSizes)
+            }
 
-        _ = try await acquire(driver: driver)
+            let reply = try await driver.receive { msg, state in
+                guard let s = state as? LocalTxMonitorState else { return state }
+                return try s.afterReceive(msg)
+            }
 
-        try await driver.send(.getSizes) { state in
-            guard let s = state as? LocalTxMonitorState else { return state }
-            return try s.afterSend(.getSizes)
+            guard case .replyGetSizes(let cap) = reply else {
+                throw ProtocolError.invalidTransition(
+                    protocol: "localTxMonitor",
+                    state: "busy",
+                    message: String(describing: reply)
+                )
+            }
+
+            logger.debug("LocalTxMonitor: sizes", metadata: [
+                "capacityBytes": "\(cap.capacityInBytes)",
+                "sizeBytes":     "\(cap.sizeInBytes)",
+                "txCount":       "\(cap.numberOfTxs)"
+            ])
+
+            CardanoMetrics
+                .gauge(CardanoMetrics.mempoolCapacityBytes)
+                .record(Double(cap.capacityInBytes))
+            CardanoMetrics
+                .gauge(CardanoMetrics.mempoolTxCount)
+                .record(Double(cap.numberOfTxs))
+
+            return cap
         }
-
-        let reply = try await driver.receive { msg, state in
-            guard let s = state as? LocalTxMonitorState else { return state }
-            return try s.afterReceive(msg)
-        }
-
-        guard case .replyGetSizes(let cap) = reply else {
-            throw ProtocolError.invalidTransition(
-                protocol: "localTxMonitor",
-                state: "busy",
-                message: String(describing: reply)
-            )
-        }
-
-        logger.debug("LocalTxMonitor: sizes", metadata: [
-            "capacityBytes": "\(cap.capacityInBytes)",
-            "sizeBytes":     "\(cap.sizeInBytes)",
-            "txCount":       "\(cap.numberOfTxs)"
-        ])
-
-        CardanoMetrics
-            .gauge(CardanoMetrics.mempoolCapacityBytes)
-            .record(Double(cap.capacityInBytes))
-        CardanoMetrics
-            .gauge(CardanoMetrics.mempoolTxCount)
-            .record(Double(cap.numberOfTxs))
-
-        try await release(driver: driver)
-
-        return cap
     }
 
     /// Acquire a mempool snapshot and return extended measure data.
@@ -216,48 +210,69 @@ public struct LocalTxMonitorClient: Sendable {
                 negotiatedVersion: negotiatedVersion, requiredVersion: required)
         }
 
-        let driver = makeDriver()
+        return try await withSnapshot { driver, _ in
+            try await driver.send(.getMeasures) { state in
+                guard let s = state as? LocalTxMonitorState else { return state }
+                return try s.afterSend(.getMeasures)
+            }
 
-        _ = try await acquire(driver: driver)
+            let reply = try await driver.receive { msg, state in
+                guard let s = state as? LocalTxMonitorState else { return state }
+                return try s.afterReceive(msg)
+            }
 
-        try await driver.send(.getMeasures) { state in
-            guard let s = state as? LocalTxMonitorState else { return state }
-            return try s.afterSend(.getMeasures)
+            guard case .replyGetMeasures(let totalTxs, let ms) = reply else {
+                throw ProtocolError.invalidTransition(
+                    protocol: "localTxMonitor",
+                    state: "busy",
+                    message: String(describing: reply)
+                )
+            }
+
+            logger.debug("LocalTxMonitor: measures", metadata: ["totalTxs": "\(totalTxs)"])
+
+            return (totalTxs: totalTxs, measures: ms)
         }
-
-        let reply = try await driver.receive { msg, state in
-            guard let s = state as? LocalTxMonitorState else { return state }
-            return try s.afterReceive(msg)
-        }
-
-        guard case .replyGetMeasures(let totalTxs, let ms) = reply else {
-            throw ProtocolError.invalidTransition(
-                protocol: "localTxMonitor",
-                state: "busy",
-                message: String(describing: reply)
-            )
-        }
-
-        logger.debug("LocalTxMonitor: measures", metadata: ["totalTxs": "\(totalTxs)"])
-
-        try await release(driver: driver)
-
-        return (totalTxs: totalTxs, measures: ms)
     }
 
     // MARK: - Private
 
-    private func makeDriver() -> ProtocolDriver<LocalTxMonitorCodec> {
-        let stream = demux.register(protocolID: MuxSDU.ProtocolID.localTxMonitor)
-        return ProtocolDriver(
-            channel: channel,
-            codec: LocalTxMonitorCodec(),
-            protocolID: MuxSDU.ProtocolID.localTxMonitor,
-            initialState: LocalTxMonitorState.idle,
-            inboundStream: stream,
-            protocolName: "localTxMonitor",
-            logger: logger
-        )
+    private func session() -> ProtocolSession<LocalTxMonitorCodec> {
+        demux.session(
+            protocolID: MuxSDU.ProtocolID.localTxMonitor, channel: channel,
+            codec: LocalTxMonitorCodec(), idle: LocalTxMonitorState.idle,
+            protocolName: "localTxMonitor", logger: logger)
+    }
+
+    /// Run `body` between acquiring and releasing a snapshot.
+    private func withSnapshot<Result: Sendable>(
+        _ body: @escaping @Sendable (ProtocolDriver<LocalTxMonitorCodec>, UInt64) async throws -> Result
+    ) async throws -> Result {
+        try await session().exchange { driver, _ in
+            try await run(body, on: driver)
+        }
+    }
+
+    private func run<Result: Sendable>(
+        _ body: @Sendable (ProtocolDriver<LocalTxMonitorCodec>, UInt64) async throws -> Result,
+        on driver: ProtocolDriver<LocalTxMonitorCodec>
+    ) async throws -> Result {
+        let result: Result
+        do {
+            result = try await body(driver, try await acquire(driver: driver))
+        } catch {
+            // Only a client that has read the whole reply may send the release.
+            if await driver.state as? LocalTxMonitorState == .acquired,
+                (try? await release(driver: driver)) != nil
+            {
+                throw error
+            }
+            logger.error("LocalTxMonitor: closing the connection after an unread reply")
+            channel.close(promise: nil)
+            throw error
+        }
+        try await release(driver: driver)
+        return result
     }
 
     private func acquire(driver: ProtocolDriver<LocalTxMonitorCodec>) async throws -> UInt64 {

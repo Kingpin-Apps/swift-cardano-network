@@ -11,8 +11,10 @@ import NIOCore
 /// portNumber  = word16
 /// ```
 ///
-/// IPv4 addresses are carried as a single big-endian `UInt32`; IPv6 addresses
-/// are carried as four big-endian `UInt32` words (high-order word first).
+/// An IPv4 address is one word with the first octet in the least significant
+/// byte, so `1.2.3.4` is `0x04030201`; the codec converts it to the form below.
+/// An IPv6 address is four words, high-order word first, each with its first
+/// octet in the most significant byte.
 public enum PeerAddress: Sendable, Equatable, Hashable {
     /// IPv4 address: `addr` is the 32-bit address in host byte order
     /// (so `127.0.0.1` is `0x7F000001`).
