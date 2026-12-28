@@ -21,9 +21,21 @@ public protocol Interface: Sendable {
     /// Execute a command issued by the governor. The Interface is free to
     /// delay or coalesce work as long as commands' observable side-effects
     /// remain in issue order *per peer*.
+    ///
+    /// Return without waiting for the network: the governor issues the next
+    /// command after this call returns, so a dial or write that is awaited
+    /// here delays every other peer. Results are reported through `events`.
+    ///
+    /// `disconnect` must also cancel a dial in progress and drop writes that
+    /// still wait.
     func dispatch(_ command: InterfaceCommand) async
 
-    /// The single inbound event stream. Drive the governor's main loop by
+    /// The single inbound event stream. After each `connect` command it must
+    /// carry exactly one `disconnected` event when the attempt or the
+    /// connection ends, and nothing from that connection after it. The
+    /// governor does not dial the peer again before that event.
+    ///
+    /// Drive the governor's main loop by
     /// `for await event in interface.events`.
     var events: AsyncStream<InterfaceEvent> { get }
 }
@@ -41,7 +53,8 @@ public enum InterfaceEvent: Sendable {
 
     /// A connection-level error occurred. The governor will typically
     /// transition the peer to `.errored` and let `ConnectionBehavior`
-    /// emit a follow-up disconnect.
+    /// emit a follow-up disconnect. Use `PeerViolationError` when the peer's
+    /// bytes break the protocol; the governor bans the peer for it.
     case errored(PeerID, any Error & Sendable)
 
     /// The connection has been closed (cleanly or after an error).
