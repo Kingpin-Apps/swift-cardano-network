@@ -277,7 +277,7 @@ public struct ChainSyncCodec: ProtocolCodec, Sendable {
                 guard let tagged = start.getSlice(at: start.readerIndex, length: length) else {
                     throw CBORError.incompleteEmbeddedValue
                 }
-                return try RawBlock(blockTag: block.era, block: block.rawCBOR, tagged: tagged)
+                return RawBlock(blockTag: block.era, block: block.rawCBOR, tagged: tagged)
             } catch CBORError.truncated {
                 // The byte string is complete, so the bytes missing inside it never
                 // arrive. Do not let the driver wait for them.

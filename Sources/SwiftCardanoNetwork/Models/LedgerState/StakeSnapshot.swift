@@ -158,6 +158,16 @@ public struct SnapshotPoolParamEntry: Serializable {
 /// - `activeStakeVMap`:   `{ StakeCredential → [Lovelace, bytes(28)] }` — read into
 ///   ``stake`` and ``delegations``.
 /// - `poolSnapshotsVMap`: `{ bytes(28) → pool snapshot }` — kept in ``poolSnapshots``.
+///
+/// Since cardano-ledger-core 1.22 (cardano-node 11.2) each snapshot is inside one more
+/// list, with values that only Leios uses after it:
+/// ```
+/// mark: [snapshot, epochNo, leiosCommitteeSize, leiosMaxKeyAge?]
+/// set:  [snapshot, leiosCommittee]
+/// go:   [snapshot]
+/// ```
+/// The snapshot is read from there. The values after it are not kept, and the snapshot
+/// is written without that list.
 public struct StakeSnapshot: Serializable {
 
     /// Stake distribution at this snapshot: credential → lovelace.
@@ -188,10 +198,12 @@ public struct StakeSnapshot: Serializable {
     }
 
     public init(from primitive: Primitive) throws {
-        guard case .list(let f) = primitive else {
+        guard case .list(var f) = primitive else {
             throw LedgerStateDecodingError.unexpectedFormat(
                 "StakeSnapshot: expected list, got \(primitive)")
         }
+        // A snapshot starts with a map, so a list there is a snapshot inside a list.
+        if case .list(let snapshot)? = f.first { f = snapshot }
         switch f.count {
         case 3:
             stake         = try Self.parseStakeMap(f[0])
@@ -224,8 +236,57 @@ public struct StakeSnapshot: Serializable {
             poolSnapshots = records
         default:
             throw LedgerStateDecodingError.unexpectedFormat(
-                "StakeSnapshot: expected [stake, delegations, poolParams], got \(f.count) elements")
+                "StakeSnapshot: expected [stake, delegations, poolParams] or [activeStake, poolSnapshots], got \(f.count) elements")
         }
+    }
+
+    /// The pool distribution of this snapshot, by the ledger's `calculatePoolDistr`.
+    ///
+    /// Pools without delegators are not part of it.
+    ///
+    /// - Throws: `LedgerStateDecodingError` when the snapshot has the older form, which
+    ///   does not hold the stake of each pool.
+    func poolDistribution() throws -> PoolDistr {
+        guard poolParams.isEmpty else {
+            throw LedgerStateDecodingError.unexpectedFormat(
+                "StakeSnapshot: no stake per pool to make the pool distribution from")
+        }
+        var total: UInt64 = 0
+        for entry in stake {
+            let sum = total.addingReportingOverflow(entry.lovelace)
+            guard !sum.overflow else {
+                throw LedgerStateDecodingError.unexpectedFormat(
+                    "StakeSnapshot: the total stake is out of range")
+            }
+            total = sum.partialValue
+        }
+        var entries: [PoolDistrEntry] = []
+        for (pool, value) in poolSnapshots {
+            // [stake, ratio, owners, ownersStake, vrf, (blsKey,) pledge, cost, margin,
+            //  numDelegators, account]
+            guard case .list(let record) = value, record.count == 10 || record.count == 11 else {
+                throw LedgerStateDecodingError.unexpectedFormat(
+                    "StakeSnapshot: unknown form of a pool snapshot: \(value)")
+            }
+            let delegators = try LedgerCBOR.uint(
+                record[record.count - 2], "StakeSnapshot numDelegators")
+            guard delegators > 0 else { continue }
+            let ratio = try LedgerCBOR.fraction(record[1], "StakeSnapshot stake ratio")
+            entries.append(
+                PoolDistrEntry(
+                    poolOperator: pool,
+                    stakeNumerator: ratio.numerator,
+                    stakeDenominator: ratio.denominator,
+                    vrfKeyHash: try VrfKeyHash(from: record[4]),
+                    absoluteStake: try LedgerCBOR.uint(record[0], "StakeSnapshot pool stake")))
+        }
+        // The ledger's order, so that equal states compare equal.
+        entries.sort {
+            $0.poolOperator.poolKeyHash.payload.lexicographicallyPrecedes(
+                $1.poolOperator.poolKeyHash.payload)
+        }
+        // The ledger uses 1 for no stake, because it divides by the total.
+        return PoolDistr(entries: entries, totalStake: max(total, 1))
     }
 
     public func toPrimitive() throws -> Primitive {

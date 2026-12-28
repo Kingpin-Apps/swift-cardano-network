@@ -12,6 +12,8 @@ import SwiftCardanoCore
 /// [stakeMark, markPoolDistr, stakeSet, stakeGo, fee]
 /// ```
 ///
+/// Newer nodes put each snapshot inside one more list; see ``StakeSnapshot``.
+///
 /// The three `StakeSnapshot` blobs (mark / set / go) each contain a full copy of
 /// stake, delegations, and pool parameters at that boundary.  `fee` (the `ssFee`
 /// Lovelace reserve for the next epoch's reward calculation) is decoded as a

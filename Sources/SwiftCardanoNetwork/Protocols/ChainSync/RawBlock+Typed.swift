@@ -8,18 +8,18 @@ extension RawBlock {
     ///
     /// The tag of a full block is not the era index that headers have: 0 is a Byron
     /// epoch boundary block, 1 a Byron main block, and 2 (Shelley) to 7 (Conway) are
-    /// one higher than the index.
+    /// one higher than the index. The same holds for the eras after Conway, whose blocks
+    /// can be passed on although `decodeEra()` cannot read them.
     ///
     /// - Parameters:
     ///   - tag: The first element.
     ///   - block: The bytes of the second element.
     ///   - tagged: The bytes of the whole array. A Byron block keeps them, because
     ///     only the tag tells the two kinds of Byron block apart.
-    init(blockTag tag: UInt64, block: ByteBuffer, tagged: ByteBuffer) throws {
+    init(blockTag tag: UInt64, block: ByteBuffer, tagged: ByteBuffer) {
         switch tag {
-        case 0, 1:  self.init(era: 0, rawCBOR: tagged)
-        case 2...7: self.init(era: tag - 1, rawCBOR: block)
-        default:    throw RawBlockError.unknownBlockTag(tag)
+        case 0, 1: self.init(era: 0, rawCBOR: tagged)
+        default:   self.init(era: tag - 1, rawCBOR: block)
         }
     }
 
@@ -44,8 +44,10 @@ extension RawBlock {
     /// bytes of `[tag, block]`, where the tag is 0 for an epoch boundary block and
     /// 1 for a main block.
     ///
-    /// - Throws: `CardanoCoreError.deserializeError` if the bytes cannot be parsed.
+    /// - Throws: `RawBlockError.unsupportedEra` for an era after Conway, or
+    ///   `CardanoCoreError.deserializeError` if the bytes cannot be parsed.
     public func decodeEra() throws -> EraBlock {
+        guard era <= CardanoEraIndex.conway else { throw RawBlockError.unsupportedEra(era) }
         let data = Data(rawCBOR.readableBytesView)
         return try EraBlock.fromBlockCBOR(data: data, era: era)
     }
@@ -83,8 +85,8 @@ extension RawBlock {
 
 // MARK: - Errors
 
-/// Errors raised when reading a full block.
+/// Errors raised when decoding a full block.
 public enum RawBlockError: Error, Sendable, Equatable {
-    /// The tag of a full block was not one of 0 (Byron) to 7 (Conway).
-    case unknownBlockTag(UInt64)
+    /// The block is from an era after Conway. The value is the era index, `RawBlock.era`.
+    case unsupportedEra(UInt64)
 }

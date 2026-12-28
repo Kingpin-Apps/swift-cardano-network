@@ -69,6 +69,9 @@ public enum PulsingRewUpdate: Serializable {
 ///  pulsingRewUpdate, poolDistribution, stashedAvvmAddresses]
 /// ```
 ///
+/// Newer ledgers do not send `poolDistribution`, which is then made from the set
+/// snapshot, and the newest put the slot of the last tick first, which is not kept.
+///
 /// `epochNo`, `blocksMadePrev`, `blocksMadeCurr`, and `epochState` are fully
 /// decoded.  The remaining three fields are kept as opaque `Primitive` blobs
 /// because `pulsingRewUpdate` is an internal ledger computation structure and
@@ -116,17 +119,26 @@ public struct DebugLedgerState: Serializable {
     }
 
     public init(from primitive: Primitive) throws {
-        guard case .list(let f) = primitive, f.count >= 6 else {
-            throw LedgerStateDecodingError.unexpectedFormat(
-                "DebugLedgerState: expected [epochNo, bprev, bcurr, epochState, rewUpd, poolDistr, ...]"
-            )
+        let expected = LedgerStateDecodingError.unexpectedFormat(
+            "DebugLedgerState: expected [(lastTickSlot,) epochNo, bprev, bcurr, epochState, rewUpd, (poolDistr,) ...]"
+        )
+        guard case .list(var f) = primitive, f.count >= 6 else { throw expected }
+        // The second element is a map in the older form, and the epoch number after the
+        // slot in the newer one.
+        if f[1].integerValue != nil {
+            f.removeFirst()
+            guard f.count >= 6 else { throw expected }
         }
         epochNo          = try Self.decodeEpochNo(f[0])
         blocksMadePrev   = try Self.decodeBlocksMade(f[1])
         blocksMadeCurr   = try Self.decodeBlocksMade(f[2])
         epochState       = try CurrentEpochState(from: f[3])
         pulsingRewUpdate = try Self.decodeStrictMaybePulsingRewUpdate(f[4])
-        poolDistribution = try PoolDistr(from: f[5])
+        // Newer ledgers do not send the distribution, because it follows from the set
+        // snapshot. The null here is then the field after it (`stashedAVVMAddresses`).
+        poolDistribution = f[5] == .null
+            ? try epochState.snapshots.stakeSet.poolDistribution()
+            : try PoolDistr(from: f[5])
     }
 
     public func toPrimitive() throws -> Primitive {

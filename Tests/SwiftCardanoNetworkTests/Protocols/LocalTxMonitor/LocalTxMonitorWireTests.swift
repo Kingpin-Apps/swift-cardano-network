@@ -1,5 +1,7 @@
 import Foundation
+import Logging
 import NIOCore
+import NIOEmbedded
 import Testing
 
 @testable import SwiftCardanoNetwork
@@ -132,6 +134,39 @@ struct LocalTxMonitorWireTests {
             version: NodeToClientVersion.v23, script: MempoolNode().answer
         ) { client, _ in
             for _ in 0..<2 { try await Self.soon { try await call(client) } }
+        }
+    }
+
+    @Test("An acquire that was not sent leaves the shared connection open")
+    func acquireNotSent() async throws {
+        let logger = Logger(label: "test")
+        let (channel, demux) = try await makeChannel(logger)
+        try await channel.pipeline.addHandler(FirstWriteFails())
+        let client = LocalTxMonitorClient(channel: channel, demux: demux, logger: logger)
+        await #expect(throws: FirstWriteFails.Refused.self) { try await client.sizes() }
+        #expect(channel.isActive)
+
+        // The protocol is still idle, so the next call can ask again.
+        let call = Task { try await client.sizes() }
+        let sent = try await channel.waitForOutboundWrite(as: MuxSDU.self)
+        #expect(Array(sent.payload.readableBytesView) == [0x81, 0x01])
+        try await channel.close()
+        await #expect(throws: (any Error).self) { try await call.value }
+    }
+}
+
+/// Refuses the first write and passes on the others.
+private final class FirstWriteFails: ChannelOutboundHandler, @unchecked Sendable {
+    typealias OutboundIn = MuxSDU
+    struct Refused: Error {}
+    private var hasFailed = false
+
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        if hasFailed {
+            context.write(data, promise: promise)
+        } else {
+            hasFailed = true
+            promise?.fail(Refused())
         }
     }
 }
