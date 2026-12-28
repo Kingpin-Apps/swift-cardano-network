@@ -261,12 +261,12 @@ public struct LocalTxMonitorClient: Sendable {
         do {
             result = try await body(driver, try await acquire(driver: driver))
         } catch {
+            let state = await driver.state as? LocalTxMonitorState
+            // Nothing was sent, so there is no snapshot. Other protocols use the
+            // connection too.
+            if state == .idle { throw error }
             // Only a client that has read the whole reply may send the release.
-            if await driver.state as? LocalTxMonitorState == .acquired,
-                (try? await release(driver: driver)) != nil
-            {
-                throw error
-            }
+            if state == .acquired, (try? await release(driver: driver)) != nil { throw error }
             logger.error("LocalTxMonitor: closing the connection after an unread reply")
             channel.close(promise: nil)
             throw error
