@@ -24,8 +24,8 @@ extension BlockFetchClient {
     /// the slots and hashes of the two points (a point that is `.origin` is not
     /// compared, and for a Byron block only the hash is, because its slot depends on
     /// the epoch length of the network), each block names the one before it as its
-    /// predecessor, and each body is the one that its header commits to (as in the ledger, except the shared
-    /// seed computation data of a Byron block). A peer that fails a check is
+    /// predecessor, and each body is the one that its header commits to (except the shared seed
+    /// computation data of a Byron block, which the ledger does not check either). A peer that fails a check is
     /// disconnected. The checks do not show that the points, or blocks fetched up to
     /// `.origin`, are on the honest chain.
     ///
