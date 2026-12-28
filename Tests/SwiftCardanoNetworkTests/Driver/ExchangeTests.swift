@@ -302,7 +302,7 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
         let block = try blockMessage([UInt8](repeating: 0, count: 1_000))
         try await ManualPeer.withPeer({
             $0.protocol.fetchLimits.maxBlocks = 2
-            $0.protocol.fetchLimits.maxDiscardedBytes = 5_000
+            $0.protocol.fetchLimits.maxDiscardedBytes = 9_000
         }) { connection, peer in
             // No end of the batch: the error must not wait for it.
             peer.answer { _ in [startBatch] + Array(repeating: block, count: 7) }
@@ -312,6 +312,21 @@ private func rawTx(_ byte: UInt8) -> RawTransaction {
             try await Task.sleep(for: .milliseconds(50))
             #expect(!peer.isDisconnected)
             for _ in 0..<3 { try? await peer.send(block, ID.blockFetch) }
+            try await peer.waitForDisconnect()
+        }
+    }
+
+    @Test("the rest of a batch is bounded also when its blocks are empty")
+    func discardingEmptyBlocksIsBounded() async throws {
+        let block = try blockMessage([])
+        try await ManualPeer.withPeer({
+            $0.protocol.fetchLimits.maxBlocks = 2
+            $0.protocol.fetchLimits.maxDiscardedBytes = 9_000
+        }) { connection, peer in
+            peer.answer { _ in [startBatch] + Array(repeating: block, count: 20) }
+            guard case BlockFetchError.tooManyBlocks(limit: 2)? =
+                try await fetch(peer, connection, from: point(1), to: point(1_000))
+            else { Issue.record("expected tooManyBlocks"); return }
             try await peer.waitForDisconnect()
         }
     }

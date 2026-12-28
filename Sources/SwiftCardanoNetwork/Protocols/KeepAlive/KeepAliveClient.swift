@@ -25,8 +25,8 @@ struct KeepAliveClient: Sendable {
     /// Send one `MsgKeepAlive` and wait for the matching response.
     ///
     /// The time limit covers sending the probe as well: a peer that stopped
-    /// reading holds up the write. Time in which this side does not read does
-    /// not count.
+    /// reading holds up the write. The wait for an earlier probe has the same
+    /// limit. Time in which this side does not read does not count.
     ///
     /// - Parameter waitsForOwedReply: Wait for a response that an earlier probe
     ///   gave up on, instead of throwing `ProtocolError.replyPending`. The peer
@@ -47,7 +47,7 @@ struct KeepAliveClient: Sendable {
 
         let rtt = try await session.exchange(
             timeout: (timeoutSeconds, timeout),
-            turnTimeout: waitsForOwedReply ? (timeoutSeconds, timeout) : nil,
+            turnTimeout: (timeoutSeconds, timeout),
             waitsForOwedReply: waitsForOwedReply
         ) { driver, _ in
             let clock = ContinuousClock()

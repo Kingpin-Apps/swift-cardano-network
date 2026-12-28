@@ -127,6 +127,7 @@ public struct BlockFetchClient: Sendable {
         var blockCount = 0
         var byteCount = 0
         var discardedBytes = 0
+        var discardingSince: ContinuousClock.Instant?
 
         while true {
             let msg = try await driver.receive { msg, state in
@@ -144,8 +145,11 @@ public struct BlockFetchClient: Sendable {
                 if caller.hasLeft {
                     // Nobody will look at the blocks of this call.
                     blocks = []
-                    discardedBytes += body.readableBytes
-                    guard discardedBytes <= limits.maxDiscardedBytes else {
+                    discardedBytes += body.readableBytes + Self.discardedBlockOverhead
+                    let since = discardingSince ?? .now
+                    discardingSince = since
+                    guard discardedBytes <= limits.maxDiscardedBytes, .now - since < Self.maxDiscardingTime
+                    else {
                         logger.warning("BlockFetch: closing instead of reading the rest of an abandoned batch")
                         await driver.closeOnViolation()
                         throw BlockFetchError.batchTooLarge(limit: limits.maxDiscardedBytes)
@@ -154,8 +158,10 @@ public struct BlockFetchClient: Sendable {
                 }
                 byteCount += body.readableBytes
                 if blockCount > limits.maxBlocks {
+                    blocks = []
                     caller.leave(throwing: BlockFetchError.tooManyBlocks(limit: limits.maxBlocks))
                 } else if byteCount > limits.maxBytes {
+                    blocks = []
                     caller.leave(throwing: BlockFetchError.batchTooLarge(limit: limits.maxBytes))
                 } else {
                     blocks.append(body)
@@ -188,6 +194,14 @@ public struct BlockFetchClient: Sendable {
             }
         }
     }
+
+    /// What each discarded block counts besides its bytes, so that a peer cannot
+    /// go on for ever with blocks that are nearly empty.
+    static let discardedBlockOverhead = 1_024
+
+    /// How long the rest of an abandoned batch may take, so that a slow peer
+    /// does not hold up later calls without end.
+    static let maxDiscardingTime = Duration.seconds(600)
 
     /// The most blocks that the range `[start, end]` can hold.
     ///

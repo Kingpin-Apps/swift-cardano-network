@@ -52,7 +52,7 @@ public struct KeepAliveHandler: Sendable {
 
     /// Start the KeepAlive probe loop.
     ///
-    /// Sends a `keepAlive` probe every `intervalSeconds`. Throws
+    /// Sends a `keepAlive` probe at once and then every `intervalSeconds`. Throws
     /// `KeepAliveError.timeout` if no response arrives within `timeoutSeconds`.
     /// Returns when the `Task` is cancelled (sends `done` before returning).
     public func run() async throws {
@@ -65,8 +65,8 @@ public struct KeepAliveHandler: Sendable {
 
         do {
             while !Task.isCancelled {
+                _ = try await client.probe(timeoutSeconds: timeoutSeconds, waitsForOwedReply: true)
                 try await Task.sleep(nanoseconds: nanoseconds(fromSeconds: intervalSeconds))
-                _ = try await client.probe(timeoutSeconds: timeoutSeconds)
             }
         } catch is CancellationError {
             // Fall through to send `done`.

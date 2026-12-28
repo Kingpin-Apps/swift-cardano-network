@@ -73,7 +73,8 @@ actor ProtocolSession<Codec: ProtocolCodec> {
     ///   - turnTimeout: How long to wait while no earlier exchange ends, and the
     ///     error that is thrown then.
     ///   - waitsForOwedReply: Wait for the reply that an abandoned exchange
-    ///     still owes, instead of throwing `ProtocolError.replyPending`.
+    ///     still owes, instead of throwing `ProtocolError.replyPending`. The
+    ///     `turnTimeout` then leaves an exchange alone whose caller still waits.
     ///   - unclaimed: Gets the output if the caller left before it was ready.
     ///     Runs before the next exchange starts.
     ///   - body: The exchange. It must leave the protocol idle, also when it
@@ -89,7 +90,7 @@ actor ProtocolSession<Codec: ProtocolCodec> {
         if !waitsForOwedReply, current?.hasLeft == true {
             throw ProtocolError.replyPending(protocol: protocolName)
         }
-        try await takeTurn(timeout: turnTimeout)
+        try await takeTurn(timeout: turnTimeout, sparesRunning: waitsForOwedReply)
         do {
             try await checkUsable()
         } catch {
@@ -166,7 +167,9 @@ actor ProtocolSession<Codec: ProtocolCodec> {
 
     // MARK: - One at a time
 
-    private func takeTurn(timeout: (seconds: Double, error: any Error)?) async throws {
+    private func takeTurn(
+        timeout: (seconds: Double, error: any Error)?, sparesRunning: Bool
+    ) async throws {
         guard isTaken else {
             isTaken = true
             return
@@ -178,6 +181,8 @@ actor ProtocolSession<Codec: ProtocolCodec> {
                 var seen = endedCount
                 while true {
                     try await TimeLimit.sleep(seconds: timeout.seconds, status: inboundStatus)
+                    // Its own time limit says how long that caller waits.
+                    if sparesRunning, let current = self.current, !current.hasLeft { continue }
                     // Somebody else got an answer: the peer is alive.
                     let count = self.endedCount
                     if count == seen { return self.stopWaiting(id, timeout.error) }

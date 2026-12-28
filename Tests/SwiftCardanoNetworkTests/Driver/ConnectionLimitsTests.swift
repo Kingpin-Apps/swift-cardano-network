@@ -454,6 +454,39 @@ private let batchDone: [UInt8] = [0x81, 0x05]
         }
     }
 
+    @Test("a probe that waits behind the loop's first one keeps its own time limit")
+    func probeBehindLoop() async throws {
+        try await ManualPeer.withPeer({
+            $0.protocol.keepAliveIntervalSeconds = 60
+            $0.protocol.keepAliveTimeoutSeconds = 30
+        }) { connection, peer in
+            try await peer.waitFor(1, ID.keepAlive)
+            let error = try await failure { try await connection.keepAlive(timeoutSeconds: 0.1) }
+            #expect(error is KeepAliveError)
+            #expect(!peer.isDisconnected)
+        }
+    }
+
+    @Test("the loop does not cut short a longer probe of the app")
+    func longProbeAndLoop() async throws {
+        try await ManualPeer.withPeer({
+            $0.protocol.keepAliveIntervalSeconds = 0.1
+            $0.protocol.keepAliveTimeoutSeconds = 0.3
+        }) { connection, peer in
+            let respond: @Sendable (ManualPeer.Message) -> [[UInt8]] = { [[0x82, 0x01] + $0.payload[2...]] }
+            let first = try await peer.waitFor(1, ID.keepAlive)[0]
+            async let long = failure { try await connection.keepAlive(timeoutSeconds: 20) }
+            try await Task.sleep(for: .milliseconds(20))
+            try await peer.send(respond(.init(protocolID: ID.keepAlive, payload: first))[0], ID.keepAlive)
+            let second = try await peer.waitFor(2, ID.keepAlive)[1]
+            try await Task.sleep(for: .milliseconds(900))
+            #expect(!peer.isDisconnected)
+            peer.answer(respond)
+            try await peer.send(respond(.init(protocolID: ID.keepAlive, payload: second))[0], ID.keepAlive)
+            #expect(try await long == nil)
+        }
+    }
+
     @Test("a response that never comes ends the connection, also when the app's probe gave up")
     func owedForEver() async throws {
         try await ManualPeer.withPeer({
