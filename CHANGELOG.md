@@ -1,3 +1,9 @@
+## 2.0.1 (2027-01-01)
+
+### Fix
+
+- **deps**: require swift-cardano-core 0.13.1
+
 ## 2.0.0 (2026-12-28)
 
 ### BREAKING CHANGE
